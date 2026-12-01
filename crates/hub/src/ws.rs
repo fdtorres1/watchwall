@@ -249,7 +249,7 @@ async fn writer_task(
                     WriterCmd::RemoveSubscription { camera_id, stream_id, reply } => {
                         let removed = subscriptions.iter().position(|s| {
                             s.camera_id == camera_id
-                                && stream_id.map_or(true, |id| id == s.stream_id)
+                                && stream_id.is_none_or(|id| id == s.stream_id)
                         });
                         let removed = removed.map(|idx| subscriptions.remove(idx).stream_id);
                         let _ = reply.send(removed);

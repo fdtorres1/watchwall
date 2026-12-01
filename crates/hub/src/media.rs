@@ -151,11 +151,16 @@ impl GopCache {
         let is_video_keyframe = flags.is_keyframe() && frame.header.codec.is_video();
         if flags.is_param_set() {
             if is_video_keyframe {
-                // Combined parameter set + keyframe: replay it once, as part of the GOP.
+                // Combined parameter set + keyframe: keep parameters for later GOPs too, while
+                // subscribe() deduplicates against gop_frames[0] so the current GOP replays once.
                 self.param_sets.clear();
+                self.param_sets.push(frame.clone());
                 self.media_since_param_set = true;
                 self.start_gop(frame, config);
             } else {
+                if flags.is_discontinuity() {
+                    self.clear_gop();
+                }
                 if self.media_since_param_set || self.param_sets.len() >= MAX_PARAM_SET_FRAMES {
                     self.param_sets.clear();
                 }
@@ -320,17 +325,13 @@ fn deliver(sub: &mut Subscriber, frame: &FanoutFrame, param_sets: &[FanoutFrame]
 
     if sub.needs_keyframe_resync && !is_eos {
         if is_keyframe {
-            let capacity = sub.tx.capacity();
-            if capacity == 0 {
+            // Replay parameter sets ahead of the keyframe; a combined PARAM_SET|KEYFRAME carries
+            // its own parameters. Stay in resync until the full recovery sequence fits.
+            let prefix: &[FanoutFrame] = if is_param_set { &[] } else { param_sets };
+            let required = prefix.len() + 1;
+            if sub.tx.capacity() < required {
                 return Delivery::Dropped;
             }
-            // Replay parameter sets ahead of the keyframe only when everything fits; a combined
-            // PARAM_SET|KEYFRAME frame carries its own parameters.
-            let prefix: &[FanoutFrame] = if !is_param_set && capacity > param_sets.len() {
-                param_sets
-            } else {
-                &[]
-            };
             for param_frame in prefix {
                 match send(sub, param_frame) {
                     Ok(()) => {}
@@ -589,6 +590,10 @@ impl MediaHub {
         state.updated_at_ms = Some(crate::now_unix_ms());
 
         let (delivered_subscribers, dropped_subscribers) = fan_out(&mut state, &frame);
+        if flags.is_end_of_stream() {
+            state.stream_id = None;
+            state.subscribers.clear();
+        }
         Ok(PublishReport {
             stream_id,
             seq,
@@ -611,20 +616,32 @@ impl MediaHub {
             .ensure_locked(&mut state, Some(profile), is_battery_solar);
         let response = start_response(camera_id, &state, stream_id);
 
-        let replay: VecDeque<FanoutFrame> = state
-            .gop
-            .param_sets
-            .iter()
-            .chain(state.gop.gop_frames.iter())
-            .cloned()
-            .collect();
-        let last_replay_seq = state.last_seq;
         // If the cache cannot hand over a complete GOP (nothing cached, or truncated), live
         // delta frames would continue from a gap: hold them back until the next keyframe.
         let needs_keyframe_resync = state.gop.awaiting_keyframe
             && state.video_codec.is_some()
             && state.state == StreamState::Live;
 
+        let replay: VecDeque<FanoutFrame> =
+            if state.gop.gop_frames.is_empty() && needs_keyframe_resync {
+                // No GOP is cached yet; resync will deliver parameter sets together with the next keyframe.
+                VecDeque::new()
+            } else if state
+                .gop
+                .gop_frames
+                .first()
+                .is_some_and(|first| first.header.flags.is_param_set())
+            {
+                state.gop.gop_frames.iter().cloned().collect()
+            } else {
+                state
+                    .gop
+                    .param_sets
+                    .iter()
+                    .chain(state.gop.gop_frames.iter())
+                    .cloned()
+                    .collect()
+            };
         let (tx, rx) = mpsc::channel(self.inner.config.subscriber_channel_capacity);
         let dropped_frames = Arc::new(AtomicU64::new(0));
         let subscriber_id = self
@@ -650,7 +667,6 @@ impl MediaHub {
                 stream_id,
                 rx,
                 replay,
-                last_replay_seq,
                 dropped_frames,
             },
         )
@@ -688,7 +704,6 @@ pub struct MediaSubscriber {
     stream_id: u32,
     rx: mpsc::Receiver<FanoutFrame>,
     replay: VecDeque<FanoutFrame>,
-    last_replay_seq: u64,
     dropped_frames: Arc<AtomicU64>,
 }
 
@@ -728,12 +743,7 @@ impl MediaSubscriber {
         if let Some(frame) = self.replay.pop_front() {
             return Poll::Ready(Some(frame));
         }
-        loop {
-            match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(frame)) if frame.seq <= self.last_replay_seq => continue,
-                other => return other,
-            }
-        }
+        self.rx.poll_recv(cx)
     }
 }
 
@@ -920,7 +930,104 @@ mod tests {
         let (_, mut sub) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
         assert_eq!(pts(&take(&mut sub, 2).await), vec![2, 3]);
         assert_idle(&mut sub).await;
-        assert_eq!(hub.camera_metrics(CAM).param_set_len, 0);
+        assert_eq!(hub.camera_metrics(CAM).param_set_len, 1);
+
+        // An ordinary follow-up keyframe still replays the preserved parameter set first.
+        key(&hub, 4, 64);
+        delta(&hub, 5, 64);
+        let (_, mut sub2) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        assert_eq!(pts(&take(&mut sub2, 3).await), vec![2, 4, 5]);
+        assert_idle(&mut sub2).await;
+    }
+
+    #[tokio::test]
+    async fn discontinuity_with_param_set_invalidates_prior_gop() {
+        let hub = big_hub();
+        param(&hub, 1);
+        key(&hub, 2, 64);
+        delta(&hub, 3, 64);
+        assert_eq!(hub.camera_metrics(CAM).gop_len, 2);
+
+        hub.publish_frame(
+            CAM,
+            MediaCodec::H264,
+            FrameFlags::DISCONTINUITY | FrameFlags::PARAM_SET,
+            4,
+            &mock::synthetic_h264_param_set(),
+        )
+        .unwrap();
+        let metrics = hub.camera_metrics(CAM);
+        assert_eq!((metrics.param_set_len, metrics.gop_len), (1, 0));
+
+        // A subscriber joining before the post-discontinuity keyframe waits for that keyframe
+        // and receives the new parameter set together with it, never the pre-discontinuity GOP.
+        let (_, mut late) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        delta(&hub, 5, 64);
+        assert_idle(&mut late).await;
+
+        key(&hub, 6, 64);
+        let resumed = take(&mut late, 2).await;
+        assert_eq!(pts(&resumed), vec![4, 6]);
+        assert!(resumed[0].header.flags.is_param_set());
+        assert!(resumed[1].header.flags.is_keyframe());
+        assert_idle(&mut late).await;
+    }
+
+    #[tokio::test]
+    async fn resync_waits_for_capacity_for_param_sets_and_keyframe() {
+        let hub = MediaHub::new(config(3, 256, 1 << 20));
+        let (_, mut stalled) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        param(&hub, 1);
+        key(&hub, 2, 64);
+        delta(&hub, 3, 64);
+        // Queue is now full (3/3): next delta triggers keyframe resync.
+        assert_eq!(delta(&hub, 4, 64).dropped_subscribers, 1);
+
+        // Drain 1 slot so capacity == 1 (enough for keyframe alone, NOT param_set + keyframe = 2).
+        assert_eq!(next(&mut stalled).await.header.pts_us, 1);
+        assert_eq!(key(&hub, 5, 64).dropped_subscribers, 1);
+        assert_eq!(delta(&hub, 6, 64).dropped_subscribers, 1);
+
+        // Drain remaining 2 slots so capacity == 3 >= 2; next keyframe delivers param_set + keyframe.
+        assert_eq!(pts(&take(&mut stalled, 2).await), vec![2, 3]);
+        assert_eq!(key(&hub, 7, 64).dropped_subscribers, 0);
+        delta(&hub, 8, 64);
+        let resumed = take(&mut stalled, 3).await;
+        assert_eq!(pts(&resumed), vec![1, 7, 8]);
+        assert!(resumed[0].header.flags.is_param_set());
+        assert!(resumed[1].header.flags.is_keyframe());
+        assert_idle(&mut stalled).await;
+    }
+
+    #[tokio::test]
+    async fn end_of_stream_retires_stream_id_and_closes_existing_subscribers() {
+        let hub = big_hub();
+        let (first, mut sub) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        param(&hub, 1);
+        key(&hub, 2, 64);
+
+        let eos_report = hub
+            .publish_frame(CAM, MediaCodec::H264, FrameFlags::END_OF_STREAM, 3, &[])
+            .unwrap();
+        assert_eq!(eos_report.stream_id, first.stream_id);
+        assert_eq!(eos_report.delivered_subscribers, 1);
+
+        let got = take(&mut sub, 3).await;
+        assert_eq!(pts(&got), vec![1, 2, 3]);
+        assert!(got[2].header.flags.is_end_of_stream());
+        // Channel closes cleanly after EOS.
+        assert!(sub.recv().await.is_none());
+
+        let metrics = hub.camera_metrics(CAM);
+        assert_eq!(metrics.stream_id, None);
+        assert_eq!(metrics.viewer_count, 0);
+        assert_eq!(hub.telemetry(CAM).unwrap().stream_id, None);
+
+        // Subsequent stream allocates a strictly newer stream_id.
+        let (second, _sub2) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        assert!(second.stream_id > first.stream_id);
+        let next_report = key(&hub, 10, 64);
+        assert_eq!(next_report.stream_id, second.stream_id);
     }
 
     #[tokio::test]

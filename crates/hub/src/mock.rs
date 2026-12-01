@@ -244,7 +244,7 @@ impl SyntheticPublisherHandle {
 
     /// Whether the publishing task has already exited.
     pub fn is_finished(&self) -> bool {
-        self.join.as_ref().map_or(true, JoinHandle::is_finished)
+        self.join.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Signals shutdown and waits for the task to publish `END_OF_STREAM` and exit.
