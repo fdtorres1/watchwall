@@ -1,6 +1,6 @@
 # Active Context
 
-**Current Phase:** `M0: Bootstrap Complete`
+**Current Phase:** `M1: Core Protocol Contracts (Issue #1 PR Open)`
 **Repository:** `fdtorres1/watchwall` (public, MIT)
 **Default Branch:** `main`
 
@@ -20,7 +20,7 @@
 
 | Issue | Milestone | Area | Status | Depends On | Summary |
 |---|---|---|---|---|---|
-| #1 | M1 | `area:protocol` | `status:ready` | — | Define `watchwall-protocol` wire contracts (REST, binary media frames, WS events, PTZ & bridge IPC) |
+| #1 | M1 | `area:protocol` | `status:in-progress` | — | Define `watchwall-protocol` wire contracts (REST, binary media frames, WS events, PTZ & bridge IPC) — PR open |
 | #2 | M1 | `area:hub` | `status:blocked` | #1 | Build Rust hub core (Axum API/WS server, keyframe-cached media fan-out, SQLite event/snapshot store) |
 | #3 | M1 | `area:rtsp` | `status:blocked` | #1, #2 | Add pure-Rust direct RTSP ingest (`retina`) for wired cameras with reconnect & health telemetry |
 | #4 | M2 | `area:bridge` | `status:blocked` | #1 | Build isolated Node/TS Eufy sidecar (`eufy-security-client`) with auth/CAPTCHA/2FA, push, P2P wake, PTZ & SD playback |
@@ -33,6 +33,6 @@
 
 ## Immediate Next Action
 
-1. Start **Issue #1** (`watchwall-protocol`) in a dedicated T3 worktree thread (`feat/issue-1-protocol-contracts`).
+1. Review and merge **Issue #1** (`feat/issue-1-protocol-contracts`) covering `crates/protocol` wire contracts and [`docs/PROTOCOL.md`](PROTOCOL.md).
 2. Once Issue #1 merges to `main`, flip **Issues #2, #4, and #6** from `status:blocked` to `status:ready`—those three lanes run cleanly in parallel across separate worktree threads.
 3. Follow [`AGENTS.md`](../AGENTS.md) and [`docs/WORKFLOW.md`](WORKFLOW.md) to delegate bulk implementation and test authoring to worker models inside each issue thread.
