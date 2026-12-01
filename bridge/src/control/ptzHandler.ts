@@ -26,6 +26,7 @@ interface CameraSteps {
 
 export class PtzHandler {
   private readonly steps = new Map<string, CameraSteps>();
+  private readonly queues = new Map<string, Promise<void>>();
   private disposed = false;
 
   constructor(private readonly options: PtzHandlerOptions) {}
@@ -35,11 +36,31 @@ export class PtzHandler {
       throw new BridgeOperationError({ code: "internal", message: "PTZ handler is disposed" });
     }
     const { serial } = requireCamera(this.options, cameraId, "ptz");
-    const { adapter } = this.options;
     if (command.action === "preset" && command.preset_id.trim() === "") {
       return { camera_id: cameraId, accepted: false, message: "preset_id must not be empty" };
     }
 
+    const previous = this.queues.get(cameraId);
+    const run = () => this.executeSerialized(cameraId, serial, command);
+    const task = previous ? previous.then(run, run) : run();
+    const settled = task.then(() => undefined, () => undefined).finally(() => {
+      if (this.queues.get(cameraId) === settled) {
+        this.queues.delete(cameraId);
+      }
+    });
+    this.queues.set(cameraId, settled);
+    return await task;
+  }
+
+  private async executeSerialized(
+    cameraId: string,
+    serial: string,
+    command: PtzCommand,
+  ): Promise<PtzCommandResponse> {
+    if (this.disposed) {
+      throw new BridgeOperationError({ code: "internal", message: "PTZ handler is disposed" });
+    }
+    const { adapter } = this.options;
     const steps = this.steps.get(cameraId);
     const previousStep = steps?.active;
     try {

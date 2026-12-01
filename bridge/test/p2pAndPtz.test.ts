@@ -415,3 +415,43 @@ test("PTZ step omitting duration_ms is stopped by stopAll before timeout", async
     ["halt", syntheticWired],
   ]);
 });
+
+test("PTZ explicit stop waits for an in-flight step and clears its timer", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture(25, 25);
+  t.after(() => ptz.dispose());
+  let releaseMove!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseMove = resolve; });
+  const panAndTilt = adapter.panAndTilt;
+  adapter.panAndTilt = async (...args) => {
+    await gate;
+    await panAndTilt(...args);
+  };
+
+  const step = ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 25 });
+  const stop = ptz.execute(wiredId, { action: "stop" });
+  await nextTurn();
+  assert.deepEqual(calls, []);
+
+  releaseMove();
+  await Promise.all([step, stop]);
+  await delay(40);
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 25, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});
+
+test("PTZ queue continues cleanly after a failed command on the same camera", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture(500, 500);
+  t.after(() => ptz.dispose());
+  let failMove!: (error: Error) => void;
+  const gate = new Promise<void>((_, reject) => { failMove = reject; });
+  adapter.panAndTilt = () => gate;
+
+  const step = ptz.execute(wiredId, { action: "step", direction: "up", duration_ms: 500 });
+  const calibrate = ptz.execute(wiredId, { action: "calibrate" });
+  failMove(new Error("station busy"));
+  await assert.rejects(step, withCode("upstream_error"));
+  await calibrate;
+  assert.deepEqual(calls, [["calibrate", syntheticWired]]);
+});
