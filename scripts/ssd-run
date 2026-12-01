@@ -60,7 +60,9 @@ mkdir -p \
   "$SWIFTPM_CACHE_PATH" \
   "$SWIFTPM_SCRATCH_PATH" \
   "$CLANG_MODULE_CACHE_PATH" \
-  "$LOCAL_DIR/data"
+  "$LOCAL_DIR/data" \
+  "$LOCAL_DIR/bridge/dist" \
+  "$LOCAL_DIR/bridge/test-out"
 
 if [ "$#" -eq 0 ]; then
   echo "usage: ./scripts/ssd-run <command> [args...]" >&2
