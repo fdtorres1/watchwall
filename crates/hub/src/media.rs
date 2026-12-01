@@ -1226,7 +1226,7 @@ impl MediaHub {
             .filter(|(_, (camera, _))| camera == camera_id)
             .map(|(id, (_, state))| (*id, Arc::clone(state)))
             .collect();
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         for (stream_id, camera) in candidates {
             let mut state = lock(&camera);

@@ -705,6 +705,7 @@ mod tests {
         serde_json::from_str(&text).unwrap()
     }
 
+    #[allow(clippy::result_large_err)] // Tungstenite requires its ErrorResponse type.
     async fn server<F, Fut>(
         ready: BridgeToHubEnvelope,
         talk: F,

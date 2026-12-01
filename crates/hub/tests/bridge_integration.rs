@@ -3320,6 +3320,7 @@ async fn managed_localhost_bridge_starts_when_ipv6_loopback_port_is_occupied() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
+#[allow(clippy::result_large_err)] // Tungstenite requires its ErrorResponse type.
 async fn managed_bridge_waits_for_foreign_sidecar_to_release_ipc_port() {
     use tokio_tungstenite::{
         accept_hdr_async,
