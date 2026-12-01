@@ -1,19 +1,21 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use watchwall_protocol::{
     AuthChallengeResponse, AuthChallengeSubmission, AuthState, AuthStatusResponse,
     CameraCapability, CameraId, CameraInfo, EventKind, EventRecord, PowerMode, PtzCommand,
     PtzCommandResponse, SdPlaybackSession, SdPlaybackStartRequest, SdPlaybackStopRequest,
-    SdRecordingListRequest, SdRecordingListResponse, SnapshotMetadata, StreamTelemetry,
-    WsServerMessage,
+    SdRecordingListRequest, SdRecordingListResponse, SnapshotMetadata, StreamProfile,
+    StreamStartResponse, StreamState, StreamStopResponse, StreamTelemetry, WsServerMessage,
 };
 
+use crate::bridge::manager::BridgeController;
 use crate::config::HubConfig;
 use crate::error::HubError;
-use crate::media::MediaHub;
+use crate::media::{MediaHub, MediaSubscriber, StreamRouteKind};
 use crate::mock::{
     default_mock_cameras, synthetic_jpeg, SyntheticPublisherHandle, SyntheticStreamConfig,
     SyntheticStreamPublisher,
@@ -48,11 +50,31 @@ pub trait CameraBackend: Send + Sync {
         req: SdRecordingListRequest,
     ) -> BoxFuture<'a, Result<SdRecordingListResponse, HubError>>;
 
+    /// Start streaming a live P2P feed on the allocated media route.
+    fn start_p2p_stream<'a>(
+        &'a self,
+        camera: &'a CameraInfo,
+        stream_id: u32,
+        profile: StreamProfile,
+        idle_timeout_secs: Option<u32>,
+        is_aux: bool,
+    ) -> BoxFuture<'a, Result<StreamState, HubError>>;
+
+    /// Stop streaming an unwatched live P2P feed.
+    fn stop_p2p_stream<'a>(
+        &'a self,
+        camera: &'a CameraInfo,
+        stream_id: u32,
+        is_aux: bool,
+    ) -> BoxFuture<'a, Result<(), HubError>>;
+
     /// Start SD card playback for `camera`.
     fn start_sd_playback<'a>(
         &'a self,
         camera: &'a CameraInfo,
+        stream_id: u32,
         req: SdPlaybackStartRequest,
+        ws_owned: bool,
     ) -> BoxFuture<'a, Result<SdPlaybackSession, HubError>>;
 
     /// Stop an active SD card playback session for `camera`.
@@ -60,7 +82,7 @@ pub trait CameraBackend: Send + Sync {
         &'a self,
         camera: &'a CameraInfo,
         req: SdPlaybackStopRequest,
-    ) -> BoxFuture<'a, Result<(), HubError>>;
+    ) -> BoxFuture<'a, Result<u32, HubError>>;
 
     /// Submit a CAPTCHA or 2FA challenge response to the upstream bridge.
     fn submit_auth_challenge(
@@ -103,10 +125,32 @@ impl CameraBackend for UnbridgedBackend {
         Box::pin(async { Err(Self::unavailable()) })
     }
 
+    fn start_p2p_stream<'a>(
+        &'a self,
+        _camera: &'a CameraInfo,
+        _stream_id: u32,
+        _profile: StreamProfile,
+        _idle_timeout_secs: Option<u32>,
+        _is_aux: bool,
+    ) -> BoxFuture<'a, Result<StreamState, HubError>> {
+        Box::pin(async { Err(Self::unavailable()) })
+    }
+
+    fn stop_p2p_stream<'a>(
+        &'a self,
+        _camera: &'a CameraInfo,
+        _stream_id: u32,
+        _is_aux: bool,
+    ) -> BoxFuture<'a, Result<(), HubError>> {
+        Box::pin(async { Err(Self::unavailable()) })
+    }
+
     fn start_sd_playback<'a>(
         &'a self,
         _camera: &'a CameraInfo,
+        _stream_id: u32,
         _req: SdPlaybackStartRequest,
+        _ws_owned: bool,
     ) -> BoxFuture<'a, Result<SdPlaybackSession, HubError>> {
         Box::pin(async { Err(Self::unavailable()) })
     }
@@ -115,7 +159,7 @@ impl CameraBackend for UnbridgedBackend {
         &'a self,
         _camera: &'a CameraInfo,
         _req: SdPlaybackStopRequest,
-    ) -> BoxFuture<'a, Result<(), HubError>> {
+    ) -> BoxFuture<'a, Result<u32, HubError>> {
         Box::pin(async { Err(Self::unavailable()) })
     }
 
@@ -191,10 +235,38 @@ impl CameraBackend for MockCameraBackend {
         })
     }
 
+    fn start_p2p_stream<'a>(
+        &'a self,
+        camera: &'a CameraInfo,
+        _stream_id: u32,
+        _profile: StreamProfile,
+        _idle_timeout_secs: Option<u32>,
+        _is_aux: bool,
+    ) -> BoxFuture<'a, Result<StreamState, HubError>> {
+        Box::pin(async move {
+            Ok(if camera.is_battery_solar() {
+                StreamState::Waking
+            } else {
+                StreamState::Connecting
+            })
+        })
+    }
+
+    fn stop_p2p_stream<'a>(
+        &'a self,
+        _camera: &'a CameraInfo,
+        _stream_id: u32,
+        _is_aux: bool,
+    ) -> BoxFuture<'a, Result<(), HubError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn start_sd_playback<'a>(
         &'a self,
         _camera: &'a CameraInfo,
+        _stream_id: u32,
         _req: SdPlaybackStartRequest,
+        _ws_owned: bool,
     ) -> BoxFuture<'a, Result<SdPlaybackSession, HubError>> {
         Box::pin(async { Err(UnbridgedBackend::unavailable()) })
     }
@@ -203,7 +275,7 @@ impl CameraBackend for MockCameraBackend {
         &'a self,
         _camera: &'a CameraInfo,
         _req: SdPlaybackStopRequest,
-    ) -> BoxFuture<'a, Result<(), HubError>> {
+    ) -> BoxFuture<'a, Result<u32, HubError>> {
         Box::pin(async { Err(UnbridgedBackend::unavailable()) })
     }
 
@@ -266,13 +338,22 @@ pub struct AppState {
     pub bus: ControlBus,
     /// Upstream camera/bridge backend.
     pub backend: Arc<dyn CameraBackend>,
+    bridge_controller: Option<BridgeController>,
     auth_status: RwLock<AuthStatusResponse>,
+    snapshot_gate: Arc<Mutex<HashMap<CameraId, u64>>>,
 }
 
 impl AppState {
-    /// Build application state with the default [`UnbridgedBackend`].
+    /// Build application state with the configured bridge backend.
     pub fn new(config: HubConfig, store: HubStore) -> Self {
-        Self::with_backend(config, store, Arc::new(UnbridgedBackend))
+        let mut state = Self::with_backend(config, store, Arc::new(UnbridgedBackend));
+        if state.config.bridge.enabled {
+            let controller =
+                BridgeController::new(state.config.bridge.clone(), state.media.clone());
+            state.backend = Arc::new(controller.clone());
+            state.bridge_controller = Some(controller);
+        }
+        state
     }
 
     /// Build application state with an explicit [`CameraBackend`].
@@ -293,8 +374,237 @@ impl AppState {
             media,
             bus: ControlBus::new(),
             backend,
+            bridge_controller: None,
             auth_status: RwLock::new(initial_auth),
+            snapshot_gate: Arc::default(),
         }
+    }
+
+    pub(crate) fn bridge_controller(&self) -> Option<&BridgeController> {
+        self.bridge_controller.as_ref()
+    }
+
+    fn has_local_rtsp(&self, camera_id: &str) -> bool {
+        self.media.has_persistent_ingest(camera_id)
+            || self
+                .config
+                .rtsp_cameras
+                .iter()
+                .any(|camera| camera.id == camera_id)
+    }
+
+    pub(crate) fn validate_live_profile(
+        &self,
+        camera_id: &str,
+        profile: StreamProfile,
+    ) -> Result<(), HubError> {
+        if profile == StreamProfile::Rtsp && self.bridge_controller().is_some() {
+            if !self.has_local_rtsp(camera_id) {
+                return Err(HubError::UnsupportedCapability(format!(
+                    "camera {camera_id} has no configured RTSP ingest"
+                )));
+            }
+            if self.media.telemetry(camera_id).is_some_and(|stream| {
+                stream.stream_id.is_some() && stream.active_profile.is_some_and(is_p2p)
+            }) {
+                return Err(HubError::UnsupportedCapability(format!(
+                    "camera {camera_id} has an active P2P primary stream"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn start_camera_stream(
+        &self,
+        camera: &CameraInfo,
+        profile: StreamProfile,
+        idle_timeout_secs: Option<u32>,
+    ) -> Result<StreamStartResponse, HubError> {
+        if profile == StreamProfile::SdPlayback {
+            return Err(HubError::InvalidRequest(
+                "start SD playback with a recording ID using the playback endpoint".into(),
+            ));
+        }
+        self.validate_live_profile(&camera.id, profile)?;
+        let is_aux = is_p2p(profile) && self.has_local_rtsp(&camera.id);
+        let profile = self.current_p2p_profile(camera, profile, is_aux);
+        let mut start = if is_aux {
+            self.media.ensure_aux_p2p_stream(&camera.id, profile)
+        } else {
+            self.media
+                .ensure_stream(&camera.id, profile, camera.is_battery_solar())
+        };
+        if let Err(err) = self
+            .start_p2p_if_needed(camera, &mut start, idle_timeout_secs, is_aux)
+            .await
+        {
+            self.media.release_idle_stream_by_id(start.stream_id);
+            return Err(err);
+        }
+        Ok(start)
+    }
+
+    pub(crate) async fn subscribe_camera_stream(
+        &self,
+        camera: &CameraInfo,
+        profile: StreamProfile,
+        idle_timeout_secs: Option<u32>,
+    ) -> Result<(StreamStartResponse, MediaSubscriber), HubError> {
+        if profile == StreamProfile::SdPlayback {
+            let (stream_id, subscriber) = self
+                .media
+                .subscribe_playback_by_camera(&camera.id)
+                .ok_or_else(|| HubError::NotFound("no active SD playback for camera".into()))?;
+            return Ok((
+                StreamStartResponse {
+                    camera_id: camera.id.clone(),
+                    stream_id,
+                    profile,
+                    state: self
+                        .media
+                        .stream_telemetry_by_id(stream_id)
+                        .map_or(StreamState::Connecting, |(_, telemetry)| telemetry.state),
+                },
+                subscriber,
+            ));
+        }
+        self.validate_live_profile(&camera.id, profile)?;
+        let is_aux = is_p2p(profile) && self.has_local_rtsp(&camera.id);
+        let profile = self.current_p2p_profile(camera, profile, is_aux);
+        let (mut start, subscriber) = if is_aux {
+            self.media.subscribe_aux_p2p(&camera.id, profile)
+        } else {
+            self.media
+                .subscribe(&camera.id, profile, camera.is_battery_solar())
+        };
+        if let Err(err) = self
+            .start_p2p_if_needed(camera, &mut start, idle_timeout_secs, is_aux)
+            .await
+        {
+            drop(subscriber);
+            self.media.release_idle_stream_by_id(start.stream_id);
+            return Err(err);
+        }
+        Ok((start, subscriber))
+    }
+
+    fn current_p2p_profile(
+        &self,
+        camera: &CameraInfo,
+        requested: StreamProfile,
+        is_aux: bool,
+    ) -> StreamProfile {
+        if !is_p2p(requested) {
+            return requested;
+        }
+        self.bridge_controller()
+            .and_then(|bridge| bridge.p2p_stream(&camera.id, is_aux))
+            .filter(|(id, _)| self.media.viewer_count_for_stream(*id).is_some())
+            .map_or(requested, |(_, profile)| profile)
+    }
+
+    async fn start_p2p_if_needed(
+        &self,
+        camera: &CameraInfo,
+        start: &mut StreamStartResponse,
+        idle_timeout_secs: Option<u32>,
+        is_aux: bool,
+    ) -> Result<(), HubError> {
+        if !is_p2p(start.profile) {
+            return Ok(());
+        }
+        let state = self
+            .backend
+            .start_p2p_stream(
+                camera,
+                start.stream_id,
+                start.profile,
+                idle_timeout_secs,
+                is_aux,
+            )
+            .await?;
+        start.profile = self.current_p2p_profile(camera, start.profile, is_aux);
+        start.state = self
+            .media
+            .stream_telemetry_by_id(start.stream_id)
+            .filter(|(_, telemetry)| telemetry.state == StreamState::Live)
+            .map_or(state, |(_, telemetry)| telemetry.state);
+        Ok(())
+    }
+
+    pub(crate) async fn stop_camera_stream(
+        &self,
+        camera: &CameraInfo,
+        stream_id: Option<u32>,
+    ) -> Result<StreamStopResponse, HubError> {
+        let is_persistent = self.media.has_persistent_ingest(&camera.id);
+        let aux_id = self
+            .bridge_controller()
+            .and_then(|bridge| bridge.p2p_stream_id(&camera.id, true));
+        if let Some(id) = stream_id.or(aux_id).or_else(|| {
+            self.media
+                .telemetry(&camera.id)
+                .and_then(|telemetry| telemetry.stream_id)
+        }) {
+            if let Some((kind, telemetry)) = self.media.stream_telemetry_by_id(id) {
+                let is_aux = matches!(&kind, StreamRouteKind::AuxP2p { camera_id } if camera_id == &camera.id);
+                let is_primary = !is_persistent
+                    && matches!(&kind, StreamRouteKind::Live { camera_id } if camera_id == &camera.id);
+                if (is_aux || is_primary) && telemetry.active_profile.is_some_and(is_p2p) {
+                    let mut active_viewers = telemetry.viewer_count;
+                    if active_viewers == 0 {
+                        if let Err(err) = self.backend.stop_p2p_stream(camera, id, is_aux).await {
+                            active_viewers = self.media.viewer_count_for_stream(id).unwrap_or(0);
+                            if !matches!(err, HubError::Conflict(_)) || active_viewers == 0 {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let stopped = active_viewers == 0;
+                    if stopped {
+                        self.media.release_idle_stream_by_id(id);
+                    }
+                    return Ok(StreamStopResponse {
+                        camera_id: camera.id.clone(),
+                        stopped,
+                        active_viewers,
+                    });
+                }
+            }
+        }
+        Ok(self.media.stop_stream(&camera.id, stream_id))
+    }
+
+    pub(crate) async fn start_sd_playback_session(
+        &self,
+        camera: &CameraInfo,
+        req: SdPlaybackStartRequest,
+        attach_subscriber: bool,
+    ) -> Result<(SdPlaybackSession, Option<MediaSubscriber>), HubError> {
+        let (stream_id, subscriber) = self
+            .media
+            .create_playback_stream(&camera.id, attach_subscriber);
+        match self
+            .backend
+            .start_sd_playback(camera, stream_id, req, attach_subscriber)
+            .await
+        {
+            Ok(session) => Ok((session, subscriber)),
+            Err(err) => {
+                drop(subscriber);
+                self.media.release_idle_stream_by_id(stream_id);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn stop_sd_playback_session(
+        &self,
+        camera: &CameraInfo,
+        req: SdPlaybackStopRequest,
+    ) -> Result<u32, HubError> {
+        self.backend.stop_sd_playback(camera, req).await
     }
 
     /// List all known cameras, merging live in-memory stream telemetry.
@@ -352,20 +662,102 @@ impl AppState {
         );
     }
 
+    /// Read the camera's snapshot generation before starting a refresh.
+    pub async fn snapshot_generation(&self, camera_id: &str) -> u64 {
+        self.snapshot_gate
+            .lock()
+            .await
+            .get(camera_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Persist a snapshot in SQLite and broadcast `SnapshotUpdated`.
     pub async fn record_snapshot(
         &self,
         metadata: SnapshotMetadata,
         image_bytes: Vec<u8>,
     ) -> Result<SnapshotMetadata, HubError> {
-        let stored = self.store.put_snapshot(metadata, image_bytes).await?;
-        self.bus.publish(
+        let gate = Arc::clone(&self.snapshot_gate);
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        // SQLite writes can finish after the caller goes away. Keep the generation
+        // and notification in the same task so they still follow the commit.
+        tokio::spawn(async move {
+            let mut gens = gate.lock().await;
+            let stored = store.put_snapshot(metadata, image_bytes).await?;
+            Self::snapshot_written(&mut gens, &bus, &stored);
+            Ok(stored)
+        })
+        .await
+        .map_err(|_| HubError::Internal("snapshot write task failed".into()))?
+    }
+
+    /// Persist and broadcast a snapshot when its capture timestamp is newer.
+    pub async fn record_snapshot_if_newer(
+        &self,
+        metadata: SnapshotMetadata,
+        image_bytes: Vec<u8>,
+    ) -> Result<Option<SnapshotMetadata>, HubError> {
+        let gate = Arc::clone(&self.snapshot_gate);
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            let mut gens = gate.lock().await;
+            let stored = store.put_snapshot_if_newer(metadata, image_bytes).await?;
+            if let Some(snapshot) = &stored {
+                Self::snapshot_written(&mut gens, &bus, snapshot);
+            }
+            Ok(stored)
+        })
+        .await
+        .map_err(|_| HubError::Internal("snapshot write task failed".into()))?
+    }
+
+    /// Store the refresh only if no other snapshot was stored while it was in flight.
+    pub async fn record_refreshed_snapshot(
+        &self,
+        metadata: SnapshotMetadata,
+        image_bytes: Vec<u8>,
+        before_generation: u64,
+    ) -> Result<SnapshotMetadata, HubError> {
+        let gate = Arc::clone(&self.snapshot_gate);
+        let store = self.store.clone();
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            let mut gens = gate.lock().await;
+            let current_gen = gens.get(&metadata.camera_id).copied().unwrap_or(0);
+            if current_gen == before_generation {
+                if let Some(stored) = store
+                    .put_snapshot_if_newer(metadata.clone(), image_bytes)
+                    .await?
+                {
+                    Self::snapshot_written(&mut gens, &bus, &stored);
+                    return Ok(stored);
+                }
+            }
+            Ok(store
+                .get_snapshot_metadata(&metadata.camera_id)
+                .await?
+                .unwrap_or(metadata))
+        })
+        .await
+        .map_err(|_| HubError::Internal("snapshot write task failed".into()))?
+    }
+
+    fn snapshot_written(
+        gens: &mut HashMap<CameraId, u64>,
+        bus: &ControlBus,
+        stored: &SnapshotMetadata,
+    ) {
+        let generation = gens.entry(stored.camera_id.clone()).or_default();
+        *generation = generation.wrapping_add(1);
+        bus.publish(
             Some(stored.camera_id.clone()),
             WsServerMessage::SnapshotUpdated {
                 snapshot: stored.clone(),
             },
         );
-        Ok(stored)
     }
 
     /// Persist an event record in SQLite and broadcast `EventReceived`.
@@ -472,5 +864,83 @@ impl AppState {
         }
 
         Ok(publishers)
+    }
+}
+
+fn is_p2p(profile: StreamProfile) -> bool {
+    matches!(profile, StreamProfile::P2P | StreamProfile::P2PHd)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_snapshot_caller_still_persists_publishes_and_advances_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshots.sqlite");
+        let state = AppState::new(HubConfig::default(), HubStore::open(&path).unwrap());
+        let camera = default_mock_cameras().into_iter().next().unwrap();
+        let camera = state.register_camera(camera).await.unwrap();
+        let before_gen = state.snapshot_generation(&camera.id).await;
+        let mut notices = state.bus.subscribe();
+
+        // A separate writer holds SQLite open so the snapshot cannot commit until the caller drops.
+        let blocker = rusqlite::Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let bytes = synthetic_jpeg("fixture-push-snapshot");
+        let metadata = SnapshotMetadata {
+            camera_id: camera.id.clone(),
+            captured_at_ms: 250,
+            content_type: "image/jpeg".into(),
+            byte_len: bytes.len() as u64,
+            width: None,
+            height: None,
+            etag: None,
+        };
+        let mut caller = Box::pin(state.record_snapshot_if_newer(metadata.clone(), bytes.clone()));
+        assert!(futures_util::poll!(&mut caller).is_pending());
+        let deadline = Duration::from_secs(5);
+        tokio::time::timeout(deadline, async {
+            while state.snapshot_gate.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("snapshot write did not acquire the gate");
+        drop(caller);
+        blocker.execute_batch("COMMIT").unwrap();
+
+        let notice = tokio::time::timeout(deadline, notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let WsServerMessage::SnapshotUpdated { snapshot } = notice.message else {
+            panic!("expected a snapshot update, received {:?}", notice.message);
+        };
+        assert_eq!(notice.camera_id.as_deref(), Some(camera.id.as_str()));
+        assert_eq!(snapshot.captured_at_ms, metadata.captured_at_ms);
+        assert_eq!(state.snapshot_generation(&camera.id).await, before_gen + 1);
+
+        let refresh = SnapshotMetadata {
+            captured_at_ms: 999,
+            ..metadata
+        };
+        let result = state
+            .record_refreshed_snapshot(refresh, synthetic_jpeg("fixture-stale-refresh"), before_gen)
+            .await
+            .unwrap();
+        assert_eq!(result, snapshot);
+        assert_eq!(
+            state.store.get_snapshot(&camera.id).await.unwrap(),
+            Some((snapshot, bytes))
+        );
+        assert_eq!(state.snapshot_generation(&camera.id).await, before_gen + 1);
+        assert!(matches!(
+            notices.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 }

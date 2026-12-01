@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use watchwall_protocol::{
     CameraCapability, CameraInfo, PowerMode, StreamProfile, StreamState, StreamTelemetry,
+    DEFAULT_BRIDGE_IPC_HOST, DEFAULT_BRIDGE_IPC_PATH, DEFAULT_BRIDGE_IPC_PORT,
     DEFAULT_HUB_BIND_ADDR,
 };
 
+use crate::bridge::client::validate_loopback_ipc_url;
 use crate::rtsp::{parse_rtsp_target, redact_rtsp_url};
 
 const RTSP_CAMERAS_JSON: &str = "WATCHWALL_RTSP_CAMERAS_JSON";
@@ -228,6 +230,163 @@ impl RtspIngestConfig {
     }
 }
 
+/// Local sidecar transport, launch settings, and supervision time limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeSupervisorConfig {
+    pub enabled: bool,
+    pub spawn: bool,
+    pub ipc_url: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub connect_timeout: Duration,
+    pub startup_timeout: Duration,
+    pub request_timeout: Duration,
+    pub heartbeat_interval: Duration,
+    pub heartbeat_timeout: Duration,
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    pub shutdown_timeout: Duration,
+    pub default_battery_idle_timeout: Duration,
+    pub wired_p2p_idle_timeout: Duration,
+}
+
+impl Default for BridgeSupervisorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            spawn: true,
+            ipc_url: format!(
+                "ws://{DEFAULT_BRIDGE_IPC_HOST}:{DEFAULT_BRIDGE_IPC_PORT}{DEFAULT_BRIDGE_IPC_PATH}"
+            ),
+            command: PathBuf::from("node"),
+            args: vec!["local/bridge/dist/index.js".to_string()],
+            working_dir: None,
+            connect_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(15),
+            request_timeout: Duration::from_secs(20),
+            heartbeat_interval: Duration::from_secs(15),
+            heartbeat_timeout: Duration::from_secs(5),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(30),
+            shutdown_timeout: Duration::from_secs(5),
+            default_battery_idle_timeout: Duration::from_secs(60),
+            wired_p2p_idle_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl BridgeSupervisorConfig {
+    fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let mut config = Self::default();
+        let nonempty = |key| {
+            lookup(key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+
+        for (key, setting) in [
+            ("WATCHWALL_BRIDGE_ENABLED", &mut config.enabled),
+            ("WATCHWALL_BRIDGE_SPAWN", &mut config.spawn),
+        ] {
+            if let Some(value) = nonempty(key) {
+                *setting = parse_bool(key, &value)?;
+            }
+        }
+
+        if let Some(url) = nonempty("WATCHWALL_BRIDGE_IPC_URL") {
+            config.ipc_url = url;
+        } else {
+            let host = nonempty("WATCHWALL_BRIDGE_HOST");
+            let port = nonempty("WATCHWALL_BRIDGE_PORT");
+            let path = nonempty("WATCHWALL_BRIDGE_PATH");
+            if host.is_some() || port.is_some() || path.is_some() {
+                let host = host.as_deref().unwrap_or(DEFAULT_BRIDGE_IPC_HOST);
+                let host = match host.to_ascii_lowercase().as_str() {
+                    "::1" => "[::1]",
+                    "[::1]" | "127.0.0.1" | "localhost" => host,
+                    _ => {
+                        return Err(invalid_setting(
+                            "WATCHWALL_BRIDGE_HOST",
+                            "must have a loopback host",
+                        ));
+                    }
+                };
+                let port = match port {
+                    Some(value) => value.parse::<u16>().map_err(|_| {
+                        invalid_setting("WATCHWALL_BRIDGE_PORT", "must be a u16 port number")
+                    })?,
+                    None => DEFAULT_BRIDGE_IPC_PORT,
+                };
+                let path = path.as_deref().unwrap_or(DEFAULT_BRIDGE_IPC_PATH);
+                if !path.starts_with('/') {
+                    return Err(invalid_setting(
+                        "WATCHWALL_BRIDGE_PATH",
+                        "must start with /",
+                    ));
+                }
+                config.ipc_url = format!("ws://{host}:{port}{path}");
+            }
+        }
+
+        if let Some(command) = lookup("WATCHWALL_BRIDGE_COMMAND") {
+            config.command = PathBuf::from(command.trim());
+        }
+        if let Some(entrypoint) = nonempty("WATCHWALL_BRIDGE_ENTRYPOINT") {
+            config.args = vec![entrypoint];
+        }
+        config.working_dir = nonempty("WATCHWALL_BRIDGE_WORKDIR").map(PathBuf::from);
+
+        for (key, setting) in [
+            (
+                "WATCHWALL_BRIDGE_BATTERY_IDLE_TIMEOUT_SECS",
+                &mut config.default_battery_idle_timeout,
+            ),
+            (
+                "WATCHWALL_BRIDGE_WIRED_P2P_IDLE_TIMEOUT_SECS",
+                &mut config.wired_p2p_idle_timeout,
+            ),
+        ] {
+            if let Some(value) = nonempty(key) {
+                *setting = Duration::from_secs(value.parse().map_err(|_| {
+                    invalid_setting(key, "must be an unsigned integer number of seconds")
+                })?);
+            }
+        }
+        Ok(config)
+    }
+
+    /// Validate the local transport and supervision settings, including when disabled.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_loopback_ipc_url(&self.ipc_url)
+            .map_err(|reason| invalid_setting("bridge.ipc_url", reason))?;
+        for (key, duration) in [
+            ("bridge.connect_timeout", self.connect_timeout),
+            ("bridge.startup_timeout", self.startup_timeout),
+            ("bridge.request_timeout", self.request_timeout),
+            ("bridge.heartbeat_interval", self.heartbeat_interval),
+            ("bridge.heartbeat_timeout", self.heartbeat_timeout),
+            ("bridge.initial_backoff", self.initial_backoff),
+            ("bridge.max_backoff", self.max_backoff),
+            ("bridge.shutdown_timeout", self.shutdown_timeout),
+        ] {
+            if duration.is_zero() {
+                return Err(invalid_setting(key, "must be greater than zero"));
+            }
+        }
+        if self.max_backoff < self.initial_backoff {
+            return Err(invalid_setting(
+                "bridge.max_backoff",
+                "must be at least initial_backoff",
+            ));
+        }
+        if self.enabled && self.spawn && self.command.as_os_str().is_empty() {
+            return Err(invalid_setting("bridge.command", "must not be empty"));
+        }
+        Ok(())
+    }
+}
+
 /// Runtime configuration for `watchwall-hub`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HubConfig {
@@ -253,6 +412,8 @@ pub struct HubConfig {
     pub rtsp_cameras: Vec<RtspCameraConfig>,
     /// Timing and health thresholds for RTSP ingest.
     pub rtsp_ingest: RtspIngestConfig,
+    /// Settings for the loopback bridge and its managed process.
+    pub bridge: BridgeSupervisorConfig,
 }
 
 impl fmt::Debug for HubConfig {
@@ -273,6 +434,7 @@ impl fmt::Debug for HubConfig {
             .field("max_events_limit", &self.max_events_limit)
             .field("rtsp_cameras", &self.rtsp_cameras)
             .field("rtsp_ingest", &self.rtsp_ingest)
+            .field("bridge", &self.bridge)
             .finish()
     }
 }
@@ -294,6 +456,7 @@ impl Default for HubConfig {
             max_events_limit: MAX_EVENTS_LIMIT,
             rtsp_cameras: Vec::new(),
             rtsp_ingest: RtspIngestConfig::default(),
+            bridge: BridgeSupervisorConfig::default(),
         }
     }
 }
@@ -409,6 +572,7 @@ impl HubConfig {
             (None, None) => Vec::new(),
         };
 
+        config.bridge = BridgeSupervisorConfig::from_lookup(&lookup)?;
         config.validate()?;
         Ok(config)
     }
@@ -481,7 +645,8 @@ impl HubConfig {
             })?;
         }
 
-        self.rtsp_ingest.validate()
+        self.rtsp_ingest.validate()?;
+        self.bridge.validate()
     }
 
     /// Returns true if bearer-token authentication must be enforced.
@@ -540,6 +705,144 @@ mod tests {
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn bridge_defaults_are_opt_in_and_loopback() {
+        let bridge = HubConfig::from_lookup(|_| None).unwrap().bridge;
+        assert!(!bridge.enabled);
+        assert!(bridge.spawn);
+        assert_eq!(bridge.ipc_url, "ws://127.0.0.1:8792/ipc");
+        assert_eq!(bridge.command, PathBuf::from("node"));
+        assert_eq!(bridge.args, ["local/bridge/dist/index.js"]);
+        assert_eq!(bridge.working_dir, None);
+        assert_eq!(bridge.connect_timeout, Duration::from_secs(5));
+        assert_eq!(bridge.startup_timeout, Duration::from_secs(15));
+        assert_eq!(bridge.request_timeout, Duration::from_secs(20));
+        assert_eq!(bridge.heartbeat_interval, Duration::from_secs(15));
+        assert_eq!(bridge.heartbeat_timeout, Duration::from_secs(5));
+        assert_eq!(bridge.initial_backoff, Duration::from_secs(1));
+        assert_eq!(bridge.max_backoff, Duration::from_secs(30));
+        assert_eq!(bridge.shutdown_timeout, Duration::from_secs(5));
+        assert_eq!(bridge.default_battery_idle_timeout, Duration::from_secs(60));
+        assert_eq!(bridge.wired_p2p_idle_timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn bridge_env_loads_launch_and_idle_settings() {
+        let bridge = HubConfig::from_lookup(lookup_from(&[
+            ("WATCHWALL_BRIDGE_ENABLED", " yes "),
+            ("WATCHWALL_BRIDGE_SPAWN", "off"),
+            ("WATCHWALL_BRIDGE_IPC_URL", " ws://localhost:9876/custom "),
+            ("WATCHWALL_BRIDGE_PORT", "ignored"),
+            ("WATCHWALL_BRIDGE_COMMAND", "node-test"),
+            ("WATCHWALL_BRIDGE_ENTRYPOINT", "dist/test.js"),
+            ("WATCHWALL_BRIDGE_WORKDIR", "test-bridge"),
+            ("WATCHWALL_BRIDGE_BATTERY_IDLE_TIMEOUT_SECS", "0"),
+            ("WATCHWALL_BRIDGE_WIRED_P2P_IDLE_TIMEOUT_SECS", "17"),
+        ]))
+        .unwrap()
+        .bridge;
+        assert!(bridge.enabled);
+        assert!(!bridge.spawn);
+        assert_eq!(bridge.ipc_url, "ws://localhost:9876/custom");
+        assert_eq!(bridge.command, PathBuf::from("node-test"));
+        assert_eq!(bridge.args, ["dist/test.js"]);
+        assert_eq!(bridge.working_dir, Some(PathBuf::from("test-bridge")));
+        assert_eq!(bridge.default_battery_idle_timeout, Duration::ZERO);
+        assert_eq!(bridge.wired_p2p_idle_timeout, Duration::from_secs(17));
+    }
+
+    #[test]
+    fn bridge_env_composes_endpoint_if_full_url_is_blank() {
+        let bridge = HubConfig::from_lookup(lookup_from(&[
+            ("WATCHWALL_BRIDGE_IPC_URL", " "),
+            ("WATCHWALL_BRIDGE_HOST", "::1"),
+            ("WATCHWALL_BRIDGE_PORT", "9876"),
+            ("WATCHWALL_BRIDGE_PATH", "/custom"),
+        ]))
+        .unwrap()
+        .bridge;
+        assert_eq!(bridge.ipc_url, "ws://[::1]:9876/custom");
+    }
+
+    #[test]
+    fn bridge_configuration_rejects_invalid_urls_and_env_values() {
+        for (key, value, expected) in [
+            (
+                "WATCHWALL_BRIDGE_IPC_URL",
+                "ws://sidecar.example:8792/ipc",
+                "bridge.ipc_url",
+            ),
+            (
+                "WATCHWALL_BRIDGE_IPC_URL",
+                "http://127.0.0.1:8792/ipc",
+                "bridge.ipc_url",
+            ),
+            ("WATCHWALL_BRIDGE_PORT", "65536", "WATCHWALL_BRIDGE_PORT"),
+            ("WATCHWALL_BRIDGE_PATH", "ipc", "WATCHWALL_BRIDGE_PATH"),
+            (
+                "WATCHWALL_BRIDGE_HOST",
+                "localhost/",
+                "WATCHWALL_BRIDGE_HOST",
+            ),
+            (
+                "WATCHWALL_BRIDGE_WIRED_P2P_IDLE_TIMEOUT_SECS",
+                "-1",
+                "WATCHWALL_BRIDGE_WIRED_P2P_IDLE_TIMEOUT_SECS",
+            ),
+        ] {
+            assert!(matches!(
+                HubConfig::from_lookup(lookup_from(&[(key, value)])),
+                Err(ConfigError::InvalidSetting { key, .. }) if key == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn bridge_configuration_rejects_invalid_supervision_settings() {
+        assert!(matches!(
+            HubConfig::from_lookup(lookup_from(&[
+                ("WATCHWALL_BRIDGE_ENABLED", "true"),
+                ("WATCHWALL_BRIDGE_COMMAND", " "),
+            ])),
+            Err(ConfigError::InvalidSetting {
+                key: "bridge.command",
+                ..
+            })
+        ));
+        for (field, bridge) in [
+            (
+                "bridge.heartbeat_timeout",
+                BridgeSupervisorConfig {
+                    heartbeat_timeout: Duration::ZERO,
+                    ..BridgeSupervisorConfig::default()
+                },
+            ),
+            (
+                "bridge.max_backoff",
+                BridgeSupervisorConfig {
+                    max_backoff: Duration::from_millis(500),
+                    ..BridgeSupervisorConfig::default()
+                },
+            ),
+            (
+                "bridge.command",
+                BridgeSupervisorConfig {
+                    enabled: true,
+                    command: PathBuf::new(),
+                    ..BridgeSupervisorConfig::default()
+                },
+            ),
+        ] {
+            let config = HubConfig {
+                bridge,
+                ..HubConfig::default()
+            };
+            assert!(
+                matches!(config.validate(), Err(ConfigError::InvalidSetting { key, .. }) if key == field)
+            );
+        }
     }
 
     #[test]

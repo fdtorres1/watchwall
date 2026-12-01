@@ -7,7 +7,7 @@ use std::{
 use rusqlite::{
     params, params_from_iter,
     types::{Type, Value},
-    Connection, OptionalExtension, Row,
+    Connection, OptionalExtension, Row, TransactionBehavior,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use watchwall_protocol::{
@@ -72,6 +72,29 @@ const SNAPSHOT_COLUMNS: &str =
     "camera_id, captured_at_ms, content_type, byte_len, width, height, etag";
 const EVENT_COLUMNS: &str = "id, camera_id, kind, occurred_at_ms, duration_ms, label, confidence,
     thumbnail_url, recording_id, acknowledged";
+
+pub(crate) fn normalize_http_etag(raw: &str) -> Option<String> {
+    fn is_etag_char(byte: u8) -> bool {
+        byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80
+    }
+
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+    if opaque
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+        .is_some_and(|tag| tag.bytes().all(is_etag_char))
+    {
+        return Some(trimmed.to_owned());
+    }
+    trimmed
+        .bytes()
+        .all(is_etag_char)
+        .then(|| format!("\"{trimmed}\""))
+}
 
 /// Shared SQLite storage for camera inventory, cached snapshots, and the event timeline.
 #[derive(Clone)]
@@ -223,13 +246,34 @@ impl HubStore {
 
     pub async fn put_snapshot(
         &self,
-        mut metadata: SnapshotMetadata,
+        metadata: SnapshotMetadata,
         image_bytes: Vec<u8>,
     ) -> Result<SnapshotMetadata, HubError> {
+        self.write_snapshot(metadata, image_bytes, false)
+            .await?
+            .ok_or_else(|| HubError::Internal("unconditional snapshot write was skipped".into()))
+    }
+
+    /// Store a snapshot only if it is at least as recent as the current snapshot.
+    pub async fn put_snapshot_if_newer(
+        &self,
+        metadata: SnapshotMetadata,
+        image_bytes: Vec<u8>,
+    ) -> Result<Option<SnapshotMetadata>, HubError> {
+        self.write_snapshot(metadata, image_bytes, true).await
+    }
+
+    async fn write_snapshot(
+        &self,
+        mut metadata: SnapshotMetadata,
+        image_bytes: Vec<u8>,
+        only_if_newer: bool,
+    ) -> Result<Option<SnapshotMetadata>, HubError> {
         self.run(move |connection| {
             let captured_at_ms = sqlite_integer(metadata.captured_at_ms, "captured_at_ms")?;
             metadata.byte_len = image_bytes.len() as u64;
             let byte_len = sqlite_integer(metadata.byte_len, "byte_len")?;
+            metadata.etag = metadata.etag.as_deref().and_then(normalize_http_etag);
             if metadata.etag.is_none() {
                 metadata.etag = Some(format!(
                     "\"{}-{}-{:016x}\"",
@@ -239,7 +283,22 @@ impl HubStore {
                 ));
             }
 
-            let transaction = connection.transaction().map_err(sqlite_error)?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_error)?;
+            if only_if_newer {
+                let previous: Option<i64> = transaction
+                    .query_row(
+                        "SELECT captured_at_ms FROM snapshots WHERE camera_id = ?",
+                        [&metadata.camera_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                if previous.is_some_and(|previous| previous > captured_at_ms) {
+                    return Ok(None);
+                }
+            }
             let updated = transaction
                 .execute(
                     "UPDATE cameras SET last_snapshot_at_ms = ? WHERE id = ?",
@@ -273,7 +332,7 @@ impl HubStore {
                 )
                 .map_err(sqlite_error)?;
             transaction.commit().map_err(sqlite_error)?;
-            Ok(metadata)
+            Ok(Some(metadata))
         })
         .await
     }
@@ -524,7 +583,9 @@ fn snapshot_from_row(row: &Row<'_>) -> rusqlite::Result<SnapshotMetadata> {
         byte_len: row.get(3)?,
         width: row.get(4)?,
         height: row.get(5)?,
-        etag: row.get(6)?,
+        etag: row
+            .get::<_, Option<String>>(6)?
+            .and_then(|tag| normalize_http_etag(&tag)),
     })
 }
 
@@ -706,6 +767,70 @@ mod tests {
         assert!(store.delete_camera("cam-a").await.unwrap());
         assert!(!store.delete_camera("cam-a").await.unwrap());
         assert_eq!(store.list_cameras().await.unwrap(), vec![cam_b]);
+    }
+
+    #[test]
+    fn normalizes_bare_hex_and_preserves_strong_and_weak_etags() {
+        for (raw, expected) in [
+            (" 0123456789abcdef\t", "\"0123456789abcdef\""),
+            ("\"strong-tag\"", "\"strong-tag\""),
+            ("W/\"weak-tag\"", "W/\"weak-tag\""),
+            ("\"café\"", "\"café\""),
+            ("W/\"東京\"", "W/\"東京\""),
+            ("W/\"\"", "W/\"\""),
+        ] {
+            assert_eq!(normalize_http_etag(raw).as_deref(), Some(expected));
+        }
+        for raw in ["", " \t", "\"", "\"bad\"tag\"", "with spaces", "bad\u{7f}"] {
+            assert_eq!(normalize_http_etag(raw), None, "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_write_replaces_malformed_etag() {
+        let store = HubStore::open_in_memory().unwrap();
+        let cam = camera("cam-a");
+        store.upsert_camera(cam.clone()).await.unwrap();
+        let mut metadata = snapshot(&cam.id);
+        metadata.etag = Some("W/\"malformed tag\"".into());
+
+        let saved = store.put_snapshot(metadata, b"a".to_vec()).await.unwrap();
+        assert_eq!(saved.etag.as_deref(), Some("\"1-100-af63dc4c8601ec8c\""));
+        assert_eq!(
+            store.get_snapshot_metadata(&cam.id).await.unwrap(),
+            Some(saved)
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_reads_normalize_legacy_etags() {
+        let store = HubStore::open_in_memory().unwrap();
+        let cam = camera("cam-a");
+        store.upsert_camera(cam.clone()).await.unwrap();
+        store
+            .put_snapshot(snapshot(&cam.id), vec![1])
+            .await
+            .unwrap();
+
+        for (raw, expected) in [
+            ("old-digest", Some("\"old-digest\"")),
+            ("W/\"invalid tag\"", None),
+        ] {
+            store
+                .run(move |connection| {
+                    connection
+                        .execute("UPDATE snapshots SET etag = ?", [raw])
+                        .map_err(sqlite_error)
+                })
+                .await
+                .unwrap();
+
+            let metadata = store.get_snapshot_metadata(&cam.id).await.unwrap().unwrap();
+            let (cached, bytes) = store.get_snapshot(&cam.id).await.unwrap().unwrap();
+            assert_eq!(metadata.etag.as_deref(), expected);
+            assert_eq!(cached, metadata);
+            assert_eq!(bytes, [1]);
+        }
     }
 
     #[tokio::test]

@@ -8,8 +8,8 @@
 //! client only stops polling its *own* media subscribers (the media hub then drops/resyncs frames
 //! for that client without affecting anyone else).
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -23,10 +23,11 @@ use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, Id, JoinHandle, JoinSet};
 use watchwall_protocol::{
-    ApiError, ApiErrorCode, CameraCapability, CameraInfo, StreamProfile, WsClientEnvelope,
-    WsClientMessage, WsServerEnvelope, WsServerMessage, PROTOCOL_VERSION,
+    ApiError, ApiErrorCode, AuthStatusResponse, CameraCapability, CameraId, CameraInfo,
+    StreamProfile, WsClientEnvelope, WsClientMessage, WsServerEnvelope, WsServerMessage,
+    PROTOCOL_VERSION,
 };
 
 use crate::error::HubError;
@@ -41,8 +42,12 @@ const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum inbound client control message/frame size (64 KiB).
 const MAX_CLIENT_WS_BYTES: usize = 64 * 1024;
+const MAX_IN_FLIGHT_WS_OPS: usize = 16;
+const CLOSED_PLAYBACK_HISTORY: usize = 64;
+const PLAYBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 
 type WsSink = SplitSink<WebSocket, Message>;
+type PlaybackKey = (String, String);
 
 /// Router exposing `GET /ws`.
 pub fn ws_router() -> Router<Arc<AppState>> {
@@ -119,11 +124,12 @@ pub async fn ws_handler(
 enum WriterCmd {
     /// Serialize and send a text envelope.
     SendEnvelope(Box<WsServerEnvelope>),
-    /// Start forwarding media for `camera_id`, replacing any previous subscription for it.
-    AddSubscription {
-        camera_id: String,
-        stream_id: u32,
-        subscriber: MediaSubscriber,
+    /// Read the current bridge auth state when the writer sends the reply.
+    ReplyAuthStatus { request_id: Option<String> },
+    /// Send the correlated reply and attach media in the same writer command.
+    AttachSubscription {
+        envelope: Box<WsServerEnvelope>,
+        attachment: SubscriptionAttachment,
     },
     /// Stop forwarding media for `camera_id`; replies with the removed stream id, if any.
     RemoveSubscription {
@@ -131,16 +137,77 @@ enum WriterCmd {
         stream_id: Option<u32>,
         reply: oneshot::Sender<Option<u32>>,
     },
+    BeginPlaybackStop {
+        key: PlaybackKey,
+        reply: oneshot::Sender<bool>,
+    },
+    CompleteStopPlayback {
+        key: PlaybackKey,
+        request_id: Option<String>,
+        stream_id: u32,
+    },
+    FailPlaybackStop {
+        key: PlaybackKey,
+        request_id: Option<String>,
+        error: HubError,
+    },
     /// `None` unsubscribes from the control bus; `Some(set)` subscribes (empty set = all cameras).
     SetEventFilter(Option<HashSet<String>>),
     /// Flush earlier commands, send a close frame and exit.
     Close,
 }
 
+enum SubscriptionAttachment {
+    Ready(Subscription),
+    Pending {
+        live: Arc<LiveAttachment>,
+        applied: oneshot::Sender<()>,
+    },
+}
+
+#[derive(Default)]
+struct LiveAttachment(Mutex<LiveAttachmentState>);
+
+#[derive(Default)]
+enum LiveAttachmentState {
+    #[default]
+    Waiting,
+    Queued(Subscription),
+    Consumed,
+}
+
+impl LiveAttachment {
+    fn lock(&self) -> MutexGuard<'_, LiveAttachmentState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn queue(&self, subscription: Subscription) -> bool {
+        let mut slot = self.lock();
+        if !matches!(*slot, LiveAttachmentState::Waiting) {
+            return false;
+        }
+        *slot = LiveAttachmentState::Queued(subscription);
+        true
+    }
+
+    fn take(&self) -> Option<Subscription> {
+        match std::mem::replace(&mut *self.lock(), LiveAttachmentState::Consumed) {
+            LiveAttachmentState::Queued(subscription) => Some(subscription),
+            LiveAttachmentState::Waiting | LiveAttachmentState::Consumed => None,
+        }
+    }
+}
+
 struct Subscription {
-    camera_id: String,
+    kind: SubscriptionKind,
     stream_id: u32,
     subscriber: MediaSubscriber,
+}
+
+#[derive(PartialEq, Eq)]
+enum SubscriptionKind {
+    Live { camera_id: String },
+    Playback(PlaybackKey),
 }
 
 /// Result of polling the set of subscriptions once.
@@ -154,6 +221,7 @@ enum MediaPoll {
 fn poll_round_robin(
     subs: &mut [Subscription],
     cursor: &mut usize,
+    stopping_playback: &HashMap<PlaybackKey, Option<WsServerMessage>>,
     cx: &mut Context<'_>,
 ) -> Poll<MediaPoll> {
     let len = subs.len();
@@ -163,6 +231,10 @@ fn poll_round_robin(
     let start = *cursor % len;
     for offset in 0..len {
         let idx = (start + offset) % len;
+        if matches!(&subs[idx].kind, SubscriptionKind::Playback(key) if stopping_playback.contains_key(key))
+        {
+            continue;
+        }
         match subs[idx].subscriber.poll_recv(cx) {
             Poll::Ready(Some(frame)) => {
                 *cursor = idx + 1;
@@ -173,6 +245,14 @@ fn poll_round_robin(
         }
     }
     Poll::Pending
+}
+
+fn auth_notice(status: AuthStatusResponse) -> WsServerMessage {
+    WsServerMessage::AuthStateChanged {
+        auth: status.auth,
+        bridge_connected: status.bridge_connected,
+        updated_at_ms: status.updated_at_ms,
+    }
 }
 
 /// Whether a control-bus notice should be forwarded under `filter` (empty = all cameras).
@@ -217,6 +297,23 @@ async fn send_or_close(sink: &mut WsSink, msg: Message, close: &Notify) -> bool 
     }
 }
 
+async fn send_envelope(sink: &mut WsSink, envelope: &WsServerEnvelope, close: &Notify) -> bool {
+    match encode_envelope(envelope) {
+        Some(msg) => send_or_close(sink, msg, close).await,
+        None => true,
+    }
+}
+
+fn remember_playback_close(closed: &mut VecDeque<u32>, stream_id: u32) {
+    if closed.contains(&stream_id) {
+        return;
+    }
+    if closed.len() == CLOSED_PLAYBACK_HISTORY {
+        closed.pop_front();
+    }
+    closed.push_back(stream_id);
+}
+
 async fn writer_task(
     mut sink: WsSink,
     mut cmd_rx: mpsc::Receiver<WriterCmd>,
@@ -227,8 +324,10 @@ async fn writer_task(
     let mut cursor = 0usize;
     let mut bus_rx: Option<broadcast::Receiver<BroadcastNotice>> = None;
     let mut filter: HashSet<String> = HashSet::new();
+    let mut stopping_playback = HashMap::new();
+    let mut closed_playback = VecDeque::with_capacity(CLOSED_PLAYBACK_HISTORY);
 
-    loop {
+    'writer: loop {
         tokio::select! {
             biased;
 
@@ -236,28 +335,108 @@ async fn writer_task(
                 let Some(cmd) = cmd else { break };
                 match cmd {
                     WriterCmd::SendEnvelope(envelope) => {
-                        if let Some(msg) = encode_envelope(&envelope) {
-                            if !send_or_close(&mut sink, msg, &close).await {
-                                break;
-                            }
+                        if !send_envelope(&mut sink, &envelope, &close).await {
+                            break;
                         }
                     }
-                    WriterCmd::AddSubscription { camera_id, stream_id, subscriber } => {
-                        subscriptions.retain(|s| s.camera_id != camera_id);
-                        subscriptions.push(Subscription { camera_id, stream_id, subscriber });
+                    WriterCmd::ReplyAuthStatus { request_id } => {
+                        let status = state.auth_status().await;
+                        let envelope = WsServerEnvelope::new(request_id, auth_notice(status));
+                        if !send_envelope(&mut sink, &envelope, &close).await {
+                            break;
+                        }
+                    }
+                    WriterCmd::AttachSubscription { envelope, attachment } => {
+                        let (subscription, applied) = match attachment {
+                            SubscriptionAttachment::Ready(subscription) => (subscription, None),
+                            SubscriptionAttachment::Pending { live, applied } => {
+                                let Some(subscription) = live.take() else { continue };
+                                (subscription, Some(applied))
+                            }
+                        };
+                        if !send_envelope(&mut sink, &envelope, &close).await {
+                            break;
+                        }
+                        subscriptions.retain(|s| s.kind != subscription.kind);
+                        subscriptions.push(subscription);
+                        if let Some(applied) = applied {
+                            let _ = applied.send(());
+                        }
                     }
                     WriterCmd::RemoveSubscription { camera_id, stream_id, reply } => {
                         let removed = subscriptions.iter().position(|s| {
-                            s.camera_id == camera_id
-                                && stream_id.is_none_or(|id| id == s.stream_id)
+                            match &s.kind {
+                                SubscriptionKind::Live { camera_id: id } => {
+                                    id == &camera_id && stream_id.is_none_or(|id| id == s.stream_id)
+                                }
+                                SubscriptionKind::Playback((id, _)) => {
+                                    id == &camera_id && stream_id == Some(s.stream_id)
+                                }
+                            }
                         });
                         let removed = removed.map(|idx| subscriptions.remove(idx).stream_id);
                         let _ = reply.send(removed);
+                    }
+                    WriterCmd::BeginPlaybackStop { key, reply } => {
+                        let begun = !stopping_playback.contains_key(&key);
+                        if reply.send(begun).is_ok() && begun {
+                            stopping_playback.insert(key, None);
+                        }
+                    }
+                    WriterCmd::CompleteStopPlayback { key, request_id, stream_id } => {
+                        stopping_playback.remove(&key);
+                        if let Some(idx) = subscriptions.iter().position(|sub| {
+                            sub.stream_id == stream_id
+                                && matches!(&sub.kind, SubscriptionKind::Playback(other) if other == &key)
+                        }) {
+                            let mut subscription = subscriptions.remove(idx);
+                            let drain_deadline = tokio::time::Instant::now() + PLAYBACK_DRAIN_TIMEOUT;
+                            while let Ok(Some(frame)) =
+                                tokio::time::timeout_at(drain_deadline, subscription.subscriber.recv()).await
+                            {
+                                if !send_or_close(&mut sink, Message::Binary(frame.encoded), &close).await {
+                                    break 'writer;
+                                }
+                            }
+                        }
+                        remember_playback_close(&mut closed_playback, stream_id);
+                        let (camera_id, session_id) = key;
+                        let message = WsServerMessage::SdPlaybackStopped { camera_id, session_id, stream_id };
+                        if !send_envelope(&mut sink, &WsServerEnvelope::new(request_id, message), &close).await {
+                            break;
+                        }
+                    }
+                    WriterCmd::FailPlaybackStop { key, request_id, error } => {
+                        let deferred = stopping_playback.remove(&key).flatten();
+                        let envelope = WsServerEnvelope::new(request_id, ws_error(error));
+                        if !send_envelope(&mut sink, &envelope, &close).await {
+                            break;
+                        }
+                        if let Some(message) = deferred {
+                            let WsServerMessage::SdPlaybackStopped { stream_id, .. } = &message else {
+                                continue;
+                            };
+                            if bus_rx.is_some()
+                                && (filter.is_empty() || filter.contains(&key.0))
+                                && !closed_playback.contains(stream_id)
+                                && !subscriptions.iter().any(|sub| {
+                                    sub.stream_id == *stream_id && matches!(sub.kind, SubscriptionKind::Playback(_))
+                                })
+                            {
+                                remember_playback_close(&mut closed_playback, *stream_id);
+                                if !send_envelope(&mut sink, &WsServerEnvelope::new(None, message), &close).await {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     WriterCmd::SetEventFilter(new_filter) => match new_filter {
                         None => {
                             bus_rx = None;
                             filter.clear();
+                            for slot in stopping_playback.values_mut() {
+                                *slot = None;
+                            }
                         }
                         Some(set) => {
                             if bus_rx.is_none() {
@@ -277,11 +456,33 @@ async fn writer_task(
                 match notice {
                     Ok(notice) => {
                         if notice_matches(&filter, &notice) {
-                            let envelope = WsServerEnvelope::new(None, notice.message);
-                            if let Some(msg) = encode_envelope(&envelope) {
-                                if !send_or_close(&mut sink, msg, &close).await {
-                                    break;
+                            if let WsServerMessage::SdPlaybackStopped { camera_id, session_id, stream_id } = &notice.message {
+                                if closed_playback.contains(stream_id)
+                                    || subscriptions.iter().any(|sub| {
+                                        sub.stream_id == *stream_id && matches!(sub.kind, SubscriptionKind::Playback(_))
+                                    })
+                                {
+                                    continue;
                                 }
+                                if let Some(slot) = stopping_playback.get_mut(&(camera_id.clone(), session_id.clone())) {
+                                    *slot = Some(notice.message);
+                                    continue;
+                                }
+                            }
+                            if state.bridge_controller().is_some() {
+                                if let WsServerMessage::AuthStateChanged { auth, bridge_connected, updated_at_ms } = &notice.message {
+                                    // A correlated reply can overtake older notices queued on the bus.
+                                    let current = state.auth_status().await;
+                                    if current.auth != *auth || current.bridge_connected != *bridge_connected
+                                        || current.updated_at_ms != *updated_at_ms
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
+                            let envelope = WsServerEnvelope::new(None, notice.message);
+                            if !send_envelope(&mut sink, &envelope, &close).await {
+                                break;
                             }
                         }
                     }
@@ -292,7 +493,7 @@ async fn writer_task(
                 }
             }
 
-            polled = std::future::poll_fn(|cx| poll_round_robin(&mut subscriptions, &mut cursor, cx)),
+            polled = std::future::poll_fn(|cx| poll_round_robin(&mut subscriptions, &mut cursor, &stopping_playback, cx)),
                 if !subscriptions.is_empty() =>
             {
                 match polled {
@@ -302,7 +503,18 @@ async fn writer_task(
                         }
                     }
                     MediaPoll::Closed(idx) => {
-                        subscriptions.remove(idx);
+                        let subscription = subscriptions.remove(idx);
+                        if let SubscriptionKind::Playback((camera_id, session_id)) = subscription.kind {
+                            let stream_id = subscription.stream_id;
+                            if closed_playback.contains(&stream_id) {
+                                continue;
+                            }
+                            remember_playback_close(&mut closed_playback, stream_id);
+                            let message = WsServerMessage::SdPlaybackStopped { camera_id, session_id, stream_id };
+                            if !send_envelope(&mut sink, &WsServerEnvelope::new(None, message), &close).await {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -312,6 +524,7 @@ async fn writer_task(
     }
     // Dropping `subscriptions` detaches every MediaSubscriber (viewer_count decrements).
     drop(subscriptions);
+    drop(cmd_rx);
     let _ = sink.close().await;
 }
 
@@ -332,6 +545,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, hello: WsServerE
     let mut writer_done = false;
     let conn = Conn { state, cmd_tx };
     let mut closing_gracefully = false;
+    let mut ops = ConnectionOps::default();
 
     loop {
         let incoming = tokio::select! {
@@ -339,6 +553,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, hello: WsServerE
             _ = &mut writer => {
                 writer_done = true;
                 break;
+            }
+            joined = ops.tasks.join_next_with_id(), if !ops.tasks.is_empty() => {
+                if let Some(result) = joined {
+                    let id = match result {
+                        Ok((id, ())) => id,
+                        Err(err) => {
+                            if err.is_panic() {
+                                tracing::error!("WebSocket bridge operation panicked");
+                            }
+                            err.id()
+                        }
+                    };
+                    ops.finished(id);
+                }
+                continue;
             }
             msg = stream.next() => msg,
         };
@@ -351,7 +580,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, hello: WsServerE
             None => break,
         };
         match msg {
-            Message::Text(raw) => match conn.handle_text(raw.as_str()).await {
+            Message::Text(raw) => match conn.handle_text(raw.as_str(), &mut ops).await {
                 Flow::Continue => {}
                 Flow::Close => {
                     closing_gracefully = true;
@@ -379,6 +608,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, hello: WsServerE
         }
     }
 
+    ops.abort_all();
+    drop(conn);
     if !writer_done {
         if !closing_gracefully {
             // Nothing worth flushing; unblock a writer possibly stalled on a full TCP buffer.
@@ -391,6 +622,60 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, hello: WsServerE
     }
 }
 
+#[derive(Default)]
+struct ConnectionOps {
+    tasks: JoinSet<()>,
+    live: HashMap<String, (AbortHandle, Arc<LiveAttachment>)>,
+    op_tails: HashMap<OpQueueKey, oneshot::Receiver<()>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum OpQueueKey {
+    Camera(CameraId),
+    Auth,
+}
+
+struct OpDone(Option<oneshot::Sender<()>>);
+
+impl Drop for OpDone {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            let _ = done.send(());
+        }
+    }
+}
+
+impl ConnectionOps {
+    fn chain_op(
+        &mut self,
+        key: OpQueueKey,
+        done: oneshot::Receiver<()>,
+    ) -> Option<oneshot::Receiver<()>> {
+        self.op_tails
+            .retain(|_, tail| matches!(tail.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        self.op_tails.insert(key, done)
+    }
+
+    fn supersede_live(&mut self, camera_id: &str) {
+        if let Some((task, attachment)) = self.live.remove(camera_id) {
+            // Drop any subscriber queued for the writer immediately.
+            drop(attachment.take());
+            task.abort();
+        }
+    }
+
+    fn finished(&mut self, generation: Id) {
+        self.live.retain(|_, (task, _)| task.id() != generation);
+    }
+
+    fn abort_all(&mut self) {
+        for (_, attachment) in self.live.values() {
+            drop(attachment.take());
+        }
+        self.tasks.abort_all();
+    }
+}
+
 enum Flow {
     Continue,
     /// Close was enqueued; let the writer flush it.
@@ -399,9 +684,19 @@ enum Flow {
     WriterGone,
 }
 
+#[derive(Clone)]
 struct Conn {
     state: Arc<AppState>,
     cmd_tx: mpsc::Sender<WriterCmd>,
+}
+
+fn ws_error(err: HubError) -> WsServerMessage {
+    if let HubError::Internal(details) = &err {
+        tracing::error!(error = %details, "ws internal error");
+    }
+    WsServerMessage::Error {
+        error: err.to_api_error(),
+    }
 }
 
 impl Conn {
@@ -426,22 +721,16 @@ impl Conn {
         request_id: Option<String>,
         result: Result<WsServerMessage, HubError>,
     ) -> Flow {
-        let sent = match result {
-            Ok(message) => self.reply(request_id, message).await,
-            Err(err) => {
-                if let HubError::Internal(details) = &err {
-                    tracing::error!(error = %details, "ws internal error");
-                }
-                self.reply_error(request_id, err.to_api_error()).await
-            }
-        };
+        let sent = self
+            .reply(request_id, result.unwrap_or_else(ws_error))
+            .await;
         match sent {
             Ok(()) => Flow::Continue,
             Err(()) => Flow::WriterGone,
         }
     }
 
-    async fn handle_text(&self, raw: &str) -> Flow {
+    async fn handle_text(&self, raw: &str, ops: &mut ConnectionOps) -> Flow {
         let envelope: WsClientEnvelope = match serde_json::from_str(raw) {
             Ok(envelope) => envelope,
             Err(err) => {
@@ -471,10 +760,15 @@ impl Conn {
             }
             return Flow::Close;
         }
-        self.dispatch(request_id, envelope.message).await
+        self.dispatch(request_id, envelope.message, ops).await
     }
 
-    async fn dispatch(&self, request_id: Option<String>, message: WsClientMessage) -> Flow {
+    async fn dispatch(
+        &self,
+        request_id: Option<String>,
+        message: WsClientMessage,
+        ops: &mut ConnectionOps,
+    ) -> Flow {
         match message {
             WsClientMessage::Ping { timestamp_ms } => {
                 let pong = WsServerMessage::Pong {
@@ -486,12 +780,59 @@ impl Conn {
             WsClientMessage::SubscribeStream {
                 camera_id,
                 profile,
-                idle_timeout_secs: _,
-            } => self.subscribe_stream(request_id, camera_id, profile).await,
+                idle_timeout_secs,
+            } => {
+                let camera = match self.state.require_camera(&camera_id).await {
+                    Ok(camera) => camera,
+                    Err(err) => return self.reply_result(request_id, Err(err)).await,
+                };
+                let wanted = profile.unwrap_or(camera.preferred_profile);
+                if !camera.has_capability(capability_for_profile(wanted)) {
+                    let err = HubError::UnsupportedCapability(format!(
+                        "camera {camera_id} does not support profile {wanted:?}"
+                    ));
+                    return self.reply_result(request_id, Err(err)).await;
+                }
+                if wanted != StreamProfile::SdPlayback {
+                    if let Err(err) = self.state.validate_live_profile(&camera.id, wanted) {
+                        return self.reply_result(request_id, Err(err)).await;
+                    }
+                }
+                if matches!(wanted, StreamProfile::P2P | StreamProfile::P2PHd) {
+                    if ops.tasks.len() >= MAX_IN_FLIGHT_WS_OPS {
+                        return self.too_many_operations(request_id).await;
+                    }
+                    ops.supersede_live(&camera_id);
+                    let conn = self.clone();
+                    let attachment = Arc::new(LiveAttachment::default());
+                    let pending = Arc::clone(&attachment);
+                    let task = ops.tasks.spawn(async move {
+                        conn.subscribe_stream(
+                            request_id,
+                            camera,
+                            wanted,
+                            idle_timeout_secs,
+                            Some(pending),
+                        )
+                        .await;
+                    });
+                    ops.live.insert(camera_id, (task, attachment));
+                    Flow::Continue
+                } else {
+                    if wanted == StreamProfile::Rtsp {
+                        ops.supersede_live(&camera_id);
+                    }
+                    self.subscribe_stream(request_id, camera, wanted, idle_timeout_secs, None)
+                        .await
+                }
+            }
             WsClientMessage::UnsubscribeStream {
                 camera_id,
                 stream_id,
             } => {
+                if stream_id.is_none() {
+                    ops.supersede_live(&camera_id);
+                }
                 self.unsubscribe_stream(request_id, camera_id, stream_id)
                     .await
             }
@@ -502,6 +843,54 @@ impl Conn {
             WsClientMessage::UnsubscribeEvents => {
                 self.flow(self.cmd(WriterCmd::SetEventFilter(None)).await)
             }
+            operation @ (WsClientMessage::PtzCommand { .. }
+            | WsClientMessage::StartSdPlayback { .. }
+            | WsClientMessage::StopSdPlayback { .. }
+            | WsClientMessage::SubmitAuthChallenge { .. }) => {
+                if ops.tasks.len() >= MAX_IN_FLIGHT_WS_OPS {
+                    return self.too_many_operations(request_id).await;
+                }
+                let key = match &operation {
+                    WsClientMessage::PtzCommand { camera_id, .. } => {
+                        OpQueueKey::Camera(camera_id.clone())
+                    }
+                    WsClientMessage::StartSdPlayback { request } => {
+                        OpQueueKey::Camera(request.camera_id.clone())
+                    }
+                    WsClientMessage::StopSdPlayback { request } => {
+                        OpQueueKey::Camera(request.camera_id.clone())
+                    }
+                    WsClientMessage::SubmitAuthChallenge { .. } => OpQueueKey::Auth,
+                    _ => unreachable!("only queued bridge operations reach this arm"),
+                };
+                let (done_tx, done_rx) = oneshot::channel();
+                let prev = ops.chain_op(key, done_rx);
+                let done = OpDone(Some(done_tx));
+                let conn = self.clone();
+                ops.tasks.spawn(async move {
+                    let _done = done;
+                    if let Some(prev) = prev {
+                        let _ = prev.await;
+                    }
+                    conn.dispatch_bridge(request_id, operation).await;
+                });
+                Flow::Continue
+            }
+        }
+    }
+
+    async fn too_many_operations(&self, request_id: Option<String>) -> Flow {
+        self.reply_result(
+            request_id,
+            Err(HubError::Conflict(
+                "too many WebSocket operations in flight".into(),
+            )),
+        )
+        .await
+    }
+
+    async fn dispatch_bridge(&self, request_id: Option<String>, message: WsClientMessage) -> Flow {
+        match message {
             WsClientMessage::PtzCommand { camera_id, command } => {
                 let result = async {
                     let camera = self.camera_with(&camera_id, CameraCapability::Ptz).await?;
@@ -516,51 +905,112 @@ impl Conn {
                     let camera = self
                         .camera_with(&request.camera_id, CameraCapability::SdPlayback)
                         .await?;
-                    let session = self
-                        .state
-                        .backend
-                        .start_sd_playback(&camera, request)
-                        .await?;
-                    Ok(WsServerMessage::SdPlaybackStarted { session })
+                    self.state
+                        .start_sd_playback_session(&camera, request, true)
+                        .await
                 }
                 .await;
-                self.reply_result(request_id, result).await
+                let (session, subscriber) = match result {
+                    Ok((session, Some(subscriber))) => (session, subscriber),
+                    Ok(_) => {
+                        return self
+                            .reply_result(
+                                request_id,
+                                Err(HubError::Internal(
+                                    "SD playback started without a subscriber".into(),
+                                )),
+                            )
+                            .await
+                    }
+                    Err(err) => return self.reply_result(request_id, Err(err)).await,
+                };
+                let subscription = Subscription {
+                    kind: SubscriptionKind::Playback((
+                        session.camera_id.clone(),
+                        session.session_id.clone(),
+                    )),
+                    stream_id: session.stream_id,
+                    subscriber,
+                };
+                self.attach(
+                    request_id,
+                    WsServerMessage::SdPlaybackStarted { session },
+                    subscription,
+                    None,
+                )
+                .await
             }
             WsClientMessage::StopSdPlayback { request } => {
-                let result = async {
-                    let camera = self
-                        .camera_with(&request.camera_id, CameraCapability::SdPlayback)
-                        .await?;
-                    self.state
-                        .backend
-                        .stop_sd_playback(&camera, request.clone())
-                        .await?;
-                    Ok(WsServerMessage::SdPlaybackStopped {
-                        camera_id: request.camera_id,
-                        session_id: request.session_id,
-                        stream_id: 0,
+                let camera = match self
+                    .camera_with(&request.camera_id, CameraCapability::SdPlayback)
+                    .await
+                {
+                    Ok(camera) => camera,
+                    Err(err) => return self.reply_result(request_id, Err(err)).await,
+                };
+                let key = (request.camera_id.clone(), request.session_id.clone());
+                let (reply, reply_rx) = oneshot::channel();
+                if self
+                    .cmd(WriterCmd::BeginPlaybackStop {
+                        key: key.clone(),
+                        reply,
                     })
+                    .await
+                    .is_err()
+                {
+                    return Flow::WriterGone;
                 }
-                .await;
-                self.reply_result(request_id, result).await
+                let Ok(begun) = reply_rx.await else {
+                    return Flow::WriterGone;
+                };
+                if !begun {
+                    return self
+                        .reply_result(
+                            request_id,
+                            Err(HubError::Conflict("SD playback is already stopping".into())),
+                        )
+                        .await;
+                }
+                let result = self.state.stop_sd_playback_session(&camera, request).await;
+                let cmd = match result {
+                    Ok(stream_id) => WriterCmd::CompleteStopPlayback {
+                        key,
+                        request_id,
+                        stream_id,
+                    },
+                    Err(error) => WriterCmd::FailPlaybackStop {
+                        key,
+                        request_id,
+                        error,
+                    },
+                };
+                self.flow(self.cmd(cmd).await)
             }
             WsClientMessage::SubmitAuthChallenge { submission } => {
                 // Never log `submission`: it may contain passwords / 2FA codes.
-                let result = async {
-                    let resp = self.state.backend.submit_auth_challenge(submission).await?;
-                    let current = self.state.auth_status().await;
-                    let status = self
-                        .state
-                        .set_auth_status(resp.auth, current.bridge_connected)
-                        .await;
-                    Ok(WsServerMessage::AuthStateChanged {
-                        auth: status.auth,
-                        bridge_connected: status.bridge_connected,
-                        updated_at_ms: status.updated_at_ms,
-                    })
+                let resp = match self.state.backend.submit_auth_challenge(submission).await {
+                    Ok(resp) => resp,
+                    Err(err) => return self.reply_result(request_id, Err(err)).await,
+                };
+                if self.state.bridge_controller().is_some() {
+                    return self.flow(self.cmd(WriterCmd::ReplyAuthStatus { request_id }).await);
                 }
-                .await;
-                self.reply_result(request_id, result).await
+                let status = self.state.auth_status().await;
+                let applied = self
+                    .state
+                    .set_auth_status(resp.auth, status.bridge_connected)
+                    .await;
+                self.reply_result(request_id, Ok(auth_notice(applied)))
+                    .await
+            }
+            _ => {
+                self.reply_result(
+                    request_id,
+                    Err(HubError::Internal(
+                        "unexpected background WebSocket command".into(),
+                    )),
+                )
+                .await
             }
         }
     }
@@ -589,45 +1039,88 @@ impl Conn {
     async fn subscribe_stream(
         &self,
         request_id: Option<String>,
-        camera_id: String,
-        profile: Option<StreamProfile>,
+        camera: CameraInfo,
+        wanted: StreamProfile,
+        idle_timeout_secs: Option<u32>,
+        pending: Option<Arc<LiveAttachment>>,
     ) -> Flow {
-        let camera = match self.state.require_camera(&camera_id).await {
-            Ok(camera) => camera,
+        let camera_id = camera.id.clone();
+        let (start, subscriber) = match self
+            .state
+            .subscribe_camera_stream(&camera, wanted, idle_timeout_secs)
+            .await
+        {
+            Ok(subscription) => subscription,
             Err(err) => return self.reply_result(request_id, Err(err)).await,
         };
-        let wanted = profile.unwrap_or(camera.preferred_profile);
-        let capability = capability_for_profile(wanted);
-        if !camera.has_capability(capability) {
-            let err = HubError::UnsupportedCapability(format!(
-                "camera {camera_id} does not support profile {wanted:?}"
-            ));
-            return self.reply_result(request_id, Err(err)).await;
-        }
-        let (start, subscriber) =
-            self.state
-                .media
-                .subscribe(&camera_id, wanted, camera.is_battery_solar());
         let stream_id = start.stream_id;
-        // Ordering invariant: StreamSubscribed is enqueued BEFORE AddSubscription. The writer
-        // drains commands before polling media, so no binary frame precedes this text frame.
+        let kind = if wanted == StreamProfile::SdPlayback {
+            let Some(session_id) = self
+                .state
+                .bridge_controller()
+                .and_then(|bridge| bridge.playback_session_id(stream_id))
+            else {
+                return self
+                    .reply_result(
+                        request_id,
+                        Err(HubError::NotFound(
+                            "no active SD playback for camera".into(),
+                        )),
+                    )
+                    .await;
+            };
+            SubscriptionKind::Playback((camera_id, session_id))
+        } else {
+            SubscriptionKind::Live { camera_id }
+        };
         let subscribed = WsServerMessage::StreamSubscribed {
             camera_id: start.camera_id,
             stream_id,
             profile: start.profile,
             state: start.state,
         };
-        if self.reply(request_id, subscribed).await.is_err() {
+        let subscription = Subscription {
+            kind,
+            stream_id,
+            subscriber,
+        };
+        self.attach(request_id, subscribed, subscription, pending)
+            .await
+    }
+
+    async fn attach(
+        &self,
+        request_id: Option<String>,
+        message: WsServerMessage,
+        subscription: Subscription,
+        pending: Option<Arc<LiveAttachment>>,
+    ) -> Flow {
+        // A pending live generation stays tracked until the writer consumes its attachment.
+        let (attachment, applied) = match pending {
+            Some(live) => {
+                if !live.queue(subscription) {
+                    return Flow::Continue;
+                }
+                let (applied, rx) = oneshot::channel();
+                (SubscriptionAttachment::Pending { live, applied }, Some(rx))
+            }
+            None => (SubscriptionAttachment::Ready(subscription), None),
+        };
+        let envelope = Box::new(WsServerEnvelope::new(request_id, message));
+        if self
+            .cmd(WriterCmd::AttachSubscription {
+                envelope,
+                attachment,
+            })
+            .await
+            .is_err()
+        {
             return Flow::WriterGone;
         }
-        self.flow(
-            self.cmd(WriterCmd::AddSubscription {
-                camera_id,
-                stream_id,
-                subscriber,
-            })
-            .await,
-        )
+        if let Some(applied) = applied {
+            let _ = applied.await;
+        }
+        Flow::Continue
     }
 
     async fn unsubscribe_stream(
@@ -689,16 +1182,19 @@ mod tests {
     fn subscription(hub: &MediaHub, camera: &str) -> Subscription {
         let (resp, subscriber) = hub.subscribe(camera, StreamProfile::Rtsp, false);
         Subscription {
-            camera_id: camera.to_string(),
+            kind: SubscriptionKind::Live {
+                camera_id: camera.into(),
+            },
             stream_id: resp.stream_id,
             subscriber,
         }
     }
 
     async fn next_media(subs: &mut [Subscription], cursor: &mut usize) -> MediaPoll {
+        let stopping = HashMap::new();
         tokio::time::timeout(
             Duration::from_secs(1),
-            std::future::poll_fn(|cx| poll_round_robin(subs, cursor, cx)),
+            std::future::poll_fn(|cx| poll_round_robin(subs, cursor, &stopping, cx)),
         )
         .await
         .expect("media within 1s")
@@ -736,9 +1232,10 @@ mod tests {
     async fn empty_subscriptions_stay_pending() {
         let mut subs: Vec<Subscription> = Vec::new();
         let mut cursor = 0;
+        let stopping = HashMap::new();
         let res = tokio::time::timeout(
             Duration::from_millis(20),
-            std::future::poll_fn(|cx| poll_round_robin(&mut subs, &mut cursor, cx)),
+            std::future::poll_fn(|cx| poll_round_robin(&mut subs, &mut cursor, &stopping, cx)),
         )
         .await;
         assert!(res.is_err());
@@ -751,6 +1248,17 @@ mod tests {
         assert_eq!(hub.camera_metrics("cam-a").viewer_count, 1);
         drop(subs);
         assert_eq!(hub.camera_metrics("cam-a").viewer_count, 0);
+    }
+
+    #[test]
+    fn superseded_attachment_releases_its_viewer_before_the_writer_reads_it() {
+        let hub = hub();
+        let queued = LiveAttachment::default();
+        assert!(queued.queue(subscription(&hub, "cam-a")));
+        assert_eq!(hub.camera_metrics("cam-a").viewer_count, 1);
+        drop(queued.take());
+        assert_eq!(hub.camera_metrics("cam-a").viewer_count, 0);
+        assert!(queued.take().is_none());
     }
 
     fn notice(camera: Option<&str>) -> BroadcastNotice {

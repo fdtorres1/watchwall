@@ -11,12 +11,14 @@ use tokio::task::JoinHandle;
 use watchwall_protocol::{ApiError, ApiErrorCode, HealthResponse};
 
 use crate::auth::AuthConfig;
+use crate::bridge::manager::BridgeSupervisor;
 use crate::error::HubError;
 use crate::rtsp::RtspIngestManager;
 use crate::state::AppState;
 
 pub mod api;
 pub mod auth;
+pub mod bridge;
 pub mod config;
 pub mod error;
 pub mod media;
@@ -76,6 +78,7 @@ pub struct RunningHub {
     /// Shared hub application state.
     pub state: Arc<AppState>,
     rtsp_manager: Option<RtspIngestManager>,
+    bridge_supervisor: Option<BridgeSupervisor>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<Result<(), HubError>>>,
 }
@@ -83,6 +86,9 @@ pub struct RunningHub {
 impl RunningHub {
     /// Trigger graceful shutdown and wait for the server task to finish.
     pub async fn shutdown(mut self) -> Result<(), HubError> {
+        if let Some(supervisor) = self.bridge_supervisor.take() {
+            supervisor.shutdown().await;
+        }
         if let Some(manager) = self.rtsp_manager.take() {
             manager.shutdown().await;
         }
@@ -100,6 +106,9 @@ impl RunningHub {
 
 impl Drop for RunningHub {
     fn drop(&mut self) {
+        if let Some(supervisor) = self.bridge_supervisor.take() {
+            supervisor.cancel();
+        }
         if let Some(manager) = self.rtsp_manager.take() {
             manager.cancel_all();
         }
@@ -122,6 +131,20 @@ pub async fn spawn_hub(state: Arc<AppState>) -> Result<RunningHub, HubError> {
         Some(RtspIngestManager::spawn_configured(Arc::clone(&state)).await?)
     };
 
+    let bridge_supervisor = if state.config.bridge.enabled && state.bridge_controller().is_some() {
+        match BridgeSupervisor::spawn(Arc::clone(&state)) {
+            Ok(supervisor) => Some(supervisor),
+            Err(err) => {
+                if let Some(manager) = rtsp_manager {
+                    manager.shutdown().await;
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let bind_addr = state.config.bind_addr;
     let bound = TcpListener::bind(bind_addr)
         .await
@@ -135,6 +158,9 @@ pub async fn spawn_hub(state: Arc<AppState>) -> Result<RunningHub, HubError> {
     let (listener, addr) = match bound {
         Ok(bound) => bound,
         Err(err) => {
+            if let Some(supervisor) = bridge_supervisor {
+                supervisor.shutdown().await;
+            }
             if let Some(manager) = rtsp_manager {
                 manager.shutdown().await;
             }
@@ -158,6 +184,7 @@ pub async fn spawn_hub(state: Arc<AppState>) -> Result<RunningHub, HubError> {
         addr,
         state,
         rtsp_manager,
+        bridge_supervisor,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
