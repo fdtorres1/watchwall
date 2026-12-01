@@ -83,13 +83,16 @@ async fn json_body(response: axum::response::Response) -> Value {
 async fn connect(
     addr: std::net::SocketAddr,
     auth: Option<&str>,
-) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+) -> Result<Socket, Box<tokio_tungstenite::tungstenite::Error>> {
     let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
     if let Some(auth) = auth {
         req.headers_mut()
             .insert(header::AUTHORIZATION, auth.parse().unwrap());
     }
-    connect_async(req).await.map(|(socket, _)| socket)
+    connect_async(req)
+        .await
+        .map(|(socket, _)| socket)
+        .map_err(Box::new)
 }
 
 async fn receive(socket: &mut Socket) -> WsServerEnvelope {
@@ -259,8 +262,9 @@ async fn bearer_auth_enforced_on_rest_and_ws() {
         );
     }
     for auth in [None, Some("Bearer wrong")] {
+        let err = connect(hub.addr, auth).await.unwrap_err();
         assert!(
-            matches!(connect(hub.addr, auth).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == StatusCode::UNAUTHORIZED)
+            matches!(*err, tokio_tungstenite::tungstenite::Error::Http(ref response) if response.status() == StatusCode::UNAUTHORIZED)
         );
     }
     let mut socket = connect(hub.addr, Some("Bearer example-token-do-not-use"))
