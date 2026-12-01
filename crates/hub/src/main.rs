@@ -5,11 +5,19 @@ use tokio::net::TcpListener;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
+use watchwall_hub::bridge::manager::BridgeSupervisor;
 use watchwall_hub::config::HubConfig;
 use watchwall_hub::rtsp::RtspIngestManager;
 use watchwall_hub::state::{AppState, MockCameraBackend};
 use watchwall_hub::store::HubStore;
 use watchwall_hub::{build_router, health_response};
+
+fn allow_log_target(target: &str) -> bool {
+    !matches!(
+        target.split("::").next(),
+        Some("retina" | "tungstenite" | "tokio_tungstenite")
+    )
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -24,12 +32,9 @@ async fn main() -> ExitCode {
     }
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    // Only the hub's RTSP diagnostics have passed through credential redaction.
+    // Transport traces can contain RTSP credentials and WebSocket payloads.
     let _ = tracing_subscriber::registry()
-        .with(filter_fn(|metadata| {
-            let target = metadata.target();
-            target != "retina" && !target.starts_with("retina::")
-        }))
+        .with(filter_fn(|metadata| allow_log_target(metadata.target())))
         .with(filter)
         .with(tracing_subscriber::fmt::layer())
         .try_init();
@@ -85,6 +90,12 @@ async fn run(args: &[String]) -> Result<(), String> {
         )
     };
 
+    let bridge_supervisor = if !state.config.mock_streams && state.config.bridge.enabled {
+        Some(BridgeSupervisor::spawn(Arc::clone(&state)).map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
+
     tracing::info!(
         bind_addr = %local_addr,
         auth_enabled = state.config.requires_auth(),
@@ -98,6 +109,9 @@ async fn run(args: &[String]) -> Result<(), String> {
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            if let Some(supervisor) = bridge_supervisor {
+                supervisor.shutdown().await;
+            }
             if let Some(manager) = rtsp_manager {
                 manager.shutdown().await;
             }
@@ -141,7 +155,122 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use watchwall_protocol::PROTOCOL_VERSION;
+    use futures_util::{SinkExt, StreamExt};
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    use watchwall_hub::bridge::client::{validate_loopback_ipc_url, IpcSession};
+    use watchwall_protocol::{
+        AuthChallengeSubmission, AuthState, BridgeToHubEnvelope, BridgeToHubMessage,
+        HubToBridgeEnvelope, HubToBridgeMessage, PROTOCOL_VERSION,
+    };
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_logs_omit_ipc_challenge_answers_and_codes() {
+        for target in ["retina", "tungstenite", "tokio_tungstenite"] {
+            assert!(!allow_log_target(target));
+            assert!(!allow_log_target(&format!("{target}::transport")));
+            assert!(allow_log_target(&format!("{target}_other")));
+        }
+        let capture = Capture::default();
+        let writer = capture.clone();
+        tracing_subscriber::registry()
+            .with(filter_fn(|metadata| allow_log_target(metadata.target())))
+            .with(EnvFilter::new("trace"))
+            .with(tracing_subscriber::fmt::layer().with_writer(move || writer.clone()))
+            .try_init()
+            .unwrap();
+
+        const ANSWER: &str = "synthetic-captcha-answer";
+        const CODE: &str = "901263";
+        const DEADLINE: Duration = Duration::from_secs(3);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint =
+            validate_loopback_ipc_url(&format!("ws://{}/ipc", listener.local_addr().unwrap()))
+                .unwrap();
+        let peer = tokio::spawn(async move {
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let ready = BridgeToHubEnvelope::new(
+                None,
+                BridgeToHubMessage::Ready {
+                    bridge_version: "fixture".into(),
+                    protocol_version: PROTOCOL_VERSION,
+                    auth: AuthState::Unconfigured,
+                    cameras: Vec::new(),
+                },
+            );
+            socket
+                .send(Message::Text(serde_json::to_string(&ready).unwrap().into()))
+                .await
+                .unwrap();
+            for expected in [ANSWER, CODE] {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                assert!(text.contains(expected));
+                let request: HubToBridgeEnvelope = serde_json::from_str(&text).unwrap();
+                assert!(matches!(
+                    request.message,
+                    HubToBridgeMessage::SubmitAuthChallenge { .. }
+                ));
+                let reply = BridgeToHubEnvelope::new(
+                    request.request_id,
+                    BridgeToHubMessage::AuthStateChanged {
+                        auth: AuthState::Unconfigured,
+                        updated_at_ms: 0,
+                    },
+                );
+                socket
+                    .send(Message::Text(serde_json::to_string(&reply).unwrap().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let (session, _) = IpcSession::connect(&endpoint, DEADLINE, Arc::new(|_| {}))
+            .await
+            .unwrap();
+        for submission in [
+            AuthChallengeSubmission::Captcha {
+                challenge_id: "fixture-captcha".into(),
+                answer: ANSWER.into(),
+            },
+            AuthChallengeSubmission::TwoFactor {
+                challenge_id: "fixture-2fa".into(),
+                code: CODE.into(),
+            },
+        ] {
+            session
+                .client
+                .request(
+                    HubToBridgeMessage::SubmitAuthChallenge { submission },
+                    DEADLINE,
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(DEADLINE, peer).await.unwrap().unwrap();
+        tracing::trace!("challenge IPC test completed");
+        let bytes = capture.0.lock().unwrap();
+        let logs = String::from_utf8_lossy(&bytes);
+        assert!(logs.contains("challenge IPC test completed"));
+        assert!(!logs.contains(ANSWER));
+        assert!(!logs.contains(CODE));
+    }
 
     #[test]
     fn hub_health_response_matches_crate_and_protocol() {

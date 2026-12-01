@@ -8,7 +8,7 @@ use thiserror::Error;
 use watchwall_protocol::{ApiError, ApiErrorCode};
 
 /// Unified error type mapped cleanly to `watchwall_protocol::ApiError` HTTP/WS responses.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum HubError {
     /// Caller is missing or presented an invalid bearer token.
     #[error("unauthorized: {0}")]

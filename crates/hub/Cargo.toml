@@ -9,6 +9,7 @@ description = "Always-on Rust media hub and RTSP/WebSocket fan-out server for Wa
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 bytes = "1"
 futures-util = "0.3"
 retina = "=0.4.13"
@@ -16,16 +17,18 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror = "2"
-tokio = { version = ">=1.40, <1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = ">=1.40, <1.48", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 watchwall-protocol = { path = "../protocol" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
-base64 = "0.22"
 http = "1"
 http-body-util = "0.1"
 tempfile = "3"
-tokio-tungstenite = "0.26"
 tower = { version = "0.5", features = ["util"] }

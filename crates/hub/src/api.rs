@@ -67,8 +67,12 @@ async fn get_snapshot(
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, content_type);
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Some(etag) = metadata.etag {
-        let etag = HeaderValue::from_str(&etag)
+    if let Some(etag) = metadata
+        .etag
+        .as_deref()
+        .and_then(crate::store::normalize_http_etag)
+    {
+        let etag = HeaderValue::from_bytes(etag.as_bytes())
             .map_err(|_| HubError::Internal("invalid cached snapshot ETag".into()))?;
         headers.insert(header::ETAG, etag);
     }
@@ -80,9 +84,12 @@ async fn refresh_snapshot(
     Path(id): Path<String>,
 ) -> Result<Json<SnapshotRefreshResponse>, HubError> {
     let camera = state.require_camera(&id).await?;
+    let before_gen = state.snapshot_generation(&id).await;
     let (mut metadata, bytes) = state.backend.refresh_snapshot(&camera).await?;
     metadata.camera_id = id;
-    let snapshot = state.record_snapshot(metadata, bytes).await?;
+    let snapshot = state
+        .record_refreshed_snapshot(metadata, bytes, before_gen)
+        .await?;
     Ok(Json(SnapshotRefreshResponse { snapshot }))
 }
 
@@ -100,11 +107,11 @@ async fn start_stream(
         StreamProfile::SdPlayback => CameraCapability::SdPlayback,
     };
     require_capability(&camera, capability)?;
-    Ok(Json(state.media.ensure_stream(
-        &id,
-        profile,
-        camera.is_battery_solar(),
-    )))
+    Ok(Json(
+        state
+            .start_camera_stream(&camera, profile, req.idle_timeout_secs)
+            .await?,
+    ))
 }
 
 async fn stop_stream(
@@ -113,8 +120,10 @@ async fn stop_stream(
     ApiJson(req): ApiJson<StreamStopRequest>,
 ) -> Result<Json<StreamStopResponse>, HubError> {
     require_matching_camera_id(&id, &req.camera_id)?;
-    state.require_camera(&id).await?;
-    Ok(Json(state.media.stop_stream(&id, req.stream_id)))
+    let camera = state.require_camera(&id).await?;
+    Ok(Json(
+        state.stop_camera_stream(&camera, req.stream_id).await?,
+    ))
 }
 
 async fn events(
@@ -141,10 +150,12 @@ async fn submit_auth_challenge(
     ApiJson(submission): ApiJson<AuthChallengeSubmission>,
 ) -> Result<Json<AuthChallengeResponse>, HubError> {
     let response = state.backend.submit_auth_challenge(submission).await?;
-    let bridge_connected = state.auth_status().await.bridge_connected;
-    state
-        .set_auth_status(response.auth.clone(), bridge_connected)
-        .await;
+    if state.bridge_controller().is_none() {
+        let bridge_connected = state.auth_status().await.bridge_connected;
+        state
+            .set_auth_status(response.auth.clone(), bridge_connected)
+            .await;
+    }
     Ok(Json(response))
 }
 
@@ -197,7 +208,8 @@ async fn start_playback(
     require_matching_camera_id(&id, &req.camera_id)?;
     let camera = state.require_camera(&id).await?;
     require_capability(&camera, CameraCapability::SdPlayback)?;
-    Ok(Json(state.backend.start_sd_playback(&camera, req).await?))
+    let (session, _) = state.start_sd_playback_session(&camera, req, false).await?;
+    Ok(Json(session))
 }
 
 async fn stop_playback(
@@ -208,7 +220,7 @@ async fn stop_playback(
     require_matching_camera_id(&id, &req.camera_id)?;
     let camera = state.require_camera(&id).await?;
     require_capability(&camera, CameraCapability::SdPlayback)?;
-    state.backend.stop_sd_playback(&camera, req).await?;
+    state.stop_sd_playback_session(&camera, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
