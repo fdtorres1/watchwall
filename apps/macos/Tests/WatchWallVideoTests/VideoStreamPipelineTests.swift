@@ -939,6 +939,96 @@ final class VideoStreamPipelineTests: XCTestCase {
         XCTAssertEqual(persistentController.stats.rendererRecoveries, 1)
     }
 
+    @MainActor
+    func testTimedPresentationElapsedTracksClockClampsToLastSampleAndAccumulatesAcrossDiscontinuity() throws {
+        let frames = try encodedFrames(codec: .h264)
+        let renderer = RecordingRenderer()
+        renderer.isReadyForMoreMediaData = false
+        let clock = TimedTestClock()
+        let controller = VideoLayerController(
+            timingMode: .timedPresentation, renderer: renderer, currentTimedTime: { clock.time }
+        )
+
+        XCTAssertNil(controller.timedPresentationElapsedMs)
+        controller.enqueue(frame: frames.parameterSets)
+        controller.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: .keyframe, ptsUs: 1_000_000, payload: frames.keyframe.payload
+        ))
+        XCTAssertNil(controller.timedPresentationElapsedMs)
+
+        renderer.isReadyForMoreMediaData = true
+        try XCTUnwrap(renderer.readyCallback)()
+        clock.time = CMTime(value: 1, timescale: 1)
+        controller.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: [], ptsUs: 45_000_000, payload: frames.delta.payload
+        ))
+        XCTAssertEqual(controller.timedPresentationElapsedMs, 0)
+
+        clock.time = CMTime(value: 10, timescale: 1)
+        XCTAssertEqual(controller.timedPresentationElapsedMs, 9_000)
+
+        clock.time = CMTime(value: 60, timescale: 1)
+        XCTAssertEqual(controller.timedPresentationElapsedMs, 44_000)
+
+        let segClock = TimedTestClock()
+        segClock.time = CMTime(value: 1, timescale: 1)
+        let segRenderer = RecordingRenderer()
+        let segController = VideoLayerController(
+            timingMode: .timedPresentation, renderer: segRenderer, currentTimedTime: { segClock.time }
+        )
+        segController.enqueue(frame: frames.parameterSets)
+        segController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: .keyframe, ptsUs: 1_000_000, payload: frames.keyframe.payload
+        ))
+        segController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: [], ptsUs: 3_000_000, payload: frames.delta.payload
+        ))
+        segClock.time = CMTime(value: 3, timescale: 1)
+        XCTAssertEqual(segController.timedPresentationElapsedMs, 2_000)
+
+        segController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: .discontinuity, ptsUs: 4_000_000, payload: Data()
+        ))
+        XCTAssertEqual(segController.timedPresentationElapsedMs, 2_000)
+
+        segClock.time = CMTime(value: 500_000, timescale: 1_000_000)
+        segController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: .keyframe, ptsUs: 500_000, payload: frames.keyframe.payload
+        ))
+        segController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: [], ptsUs: 1_500_000, payload: frames.delta.payload
+        ))
+        segClock.time = CMTime(value: 1_500_000, timescale: 1_000_000)
+        XCTAssertEqual(segController.timedPresentationElapsedMs, 3_000)
+
+        segController.enqueue(frame: .endOfStream(streamId: 7, codec: .h264, ptsUs: 2_000_000))
+        XCTAssertNil(segController.timedPresentationElapsedMs)
+        XCTAssertEqual(segController.lastTimedPresentationElapsedMs, 3_000)
+
+        segController.flushAndReset()
+        XCTAssertNil(segController.timedPresentationElapsedMs)
+        XCTAssertNil(segController.lastTimedPresentationElapsedMs)
+
+        let failClock = TimedTestClock()
+        failClock.time = CMTime(value: 1, timescale: 1)
+        let failRenderer = RecordingRenderer()
+        let failController = VideoLayerController(
+            timingMode: .timedPresentation, renderer: failRenderer, currentTimedTime: { failClock.time }
+        )
+        failController.enqueue(frame: frames.parameterSets)
+        failController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: .keyframe, ptsUs: 1_000_000, payload: frames.keyframe.payload
+        ))
+        failController.enqueue(frame: try MediaFrame(
+            streamId: 7, codec: .h264, flags: [], ptsUs: 4_000_000, payload: frames.delta.payload
+        ))
+        failClock.time = CMTime(value: 3_500_000, timescale: 1_000_000)
+        failRenderer.setStatusSilently(.failed)
+        failController.enqueue(frame: .endOfStream(streamId: 7, codec: .h264, ptsUs: 4_000_000))
+        XCTAssertNil(failController.timedPresentationElapsedMs)
+        XCTAssertEqual(failController.lastTimedPresentationElapsedMs, 2_500)
+    }
+
     private nonisolated func waitForSemaphore(_ semaphore: DispatchSemaphore) {
         semaphore.wait()
     }

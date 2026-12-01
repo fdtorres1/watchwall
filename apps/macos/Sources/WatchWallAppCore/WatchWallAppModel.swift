@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import WatchWallClient
 import WatchWallProtocol
 import WatchWallVideo
@@ -197,6 +198,7 @@ public final class WatchWallAppModel {
     @ObservationIgnored var batteryWakeStartupTimeoutSecs: UInt32 = 20
     @ObservationIgnored var playbackDisconnectStopTimeout: Duration = .seconds(2)
     @ObservationIgnored var playbackDisconnectPendingStartTimeout: Duration = .seconds(16)
+    @ObservationIgnored package var playbackProgressInterval: Duration = .milliseconds(100)
     @ObservationIgnored public private(set) var restClient: HubRESTClient?
     @ObservationIgnored private var manager: HubConnectionManager?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
@@ -232,6 +234,7 @@ public final class WatchWallAppModel {
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var eventsQuery = EventQuery()
     @ObservationIgnored private var eventsDuringReload: [EventRecord]?
+    @ObservationIgnored private var recentBatteryWakeEventIds: [String] = []
     @ObservationIgnored private var recordingsTask: Task<Void, Never>?
     @ObservationIgnored private var authStatusTask: Task<Void, Never>?
     @ObservationIgnored private var authChallengeTask: Task<Void, Never>?
@@ -247,8 +250,7 @@ public final class WatchWallAppModel {
     @ObservationIgnored private var playbackEndGeneration: UInt64?
     @ObservationIgnored private var completedPlaybackMediaDurationMs: UInt64?
     @ObservationIgnored private var earlyPlaybackFrames: [StreamSubscriptionInstance: EarlyPlaybackBuffer] = [:]
-    @ObservationIgnored private var playbackFirstPtsUs: UInt64?
-    @ObservationIgnored private var playbackPtsOffsetMs: UInt64 = 0
+    @ObservationIgnored private let playbackProgressTask = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     @ObservationIgnored private var authoritativeAuthTimestamp: UInt64?
     @ObservationIgnored private var healthTask: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -317,6 +319,13 @@ public final class WatchWallAppModel {
             self?.failTimedPlaybackIfActive(message)
         }
         refreshStoredTokenState()
+    }
+
+    deinit {
+        playbackProgressTask.withLock { task in
+            task?.cancel()
+            task = nil
+        }
     }
 
     // Preserve trailing-closure transport calls from before the injectable clock was added.
@@ -458,6 +467,7 @@ public final class WatchWallAppModel {
     func setMode(_ newMode: Mode) {
         guard newMode != mode else { return }
         stopEverything()
+        recentBatteryWakeEventIds.removeAll()
         mode = newMode
         selectedCameraId = nil
         wallLayout = .grid2x2
@@ -1372,6 +1382,7 @@ public final class WatchWallAppModel {
         slotsByCameraId.removeAll()
         thumbnailCache.clear()
         events.removeAll()
+        recentBatteryWakeEventIds.removeAll()
         eventsNextCursor = nil
         selectedEventId = nil
         sdRecordings.removeAll()
@@ -1832,13 +1843,35 @@ public final class WatchWallAppModel {
     }
 
     private func receiveEvent(_ event: EventRecord) {
-        guard !events.contains(where: { $0.id == event.id }) else { return }
+        if var reloadBuffer = eventsDuringReload {
+            if let existing = reloadBuffer.firstIndex(where: { $0.id == event.id }) {
+                reloadBuffer[existing] = event
+            } else {
+                reloadBuffer.insert(event, at: 0)
+            }
+            eventsDuringReload = reloadBuffer
+        }
+        if let index = events.firstIndex(where: { $0.id == event.id }) {
+            let timestampChanged = events[index].occurredAtMs != event.occurredAtMs
+            events[index] = event
+            if timestampChanged {
+                events.sort { $0.occurredAtMs > $1.occurredAtMs }
+            }
+            return
+        }
         events.insert(event, at: 0)
-        eventsDuringReload?.append(event)
+        if events.count > 1, events[0].occurredAtMs < events[1].occurredAtMs {
+            events.sort { $0.occurredAtMs > $1.occurredAtMs }
+        }
+        guard !recentBatteryWakeEventIds.contains(event.id) else { return }
         guard preferences.autoWakeBatteryOnMotion,
               [.motion, .person, .pet, .vehicle, .ring].contains(event.kind),
               cameras.contains(where: { $0.id == event.cameraId && $0.powerMode == .batterySolar && $0.enabled })
         else { return }
+        recentBatteryWakeEventIds.append(event.id)
+        if recentBatteryWakeEventIds.count > 128 {
+            recentBatteryWakeEventIds.removeFirst(recentBatteryWakeEventIds.count - 128)
+        }
         if slotsByCameraId[event.cameraId]?.isBatteryAwake == true {
             extendBatteryWake(event.cameraId)
         } else {
@@ -1950,7 +1983,6 @@ public final class WatchWallAppModel {
         selectedRecordingId = recording.recordingId
         sdPlaybackStartOffsetMs = offset
         sdPlaybackElapsedMs = offset
-        playbackPtsOffsetMs = offset
         sdPlaybackState = .starting
         if mode == .mockPreview {
             startMockPlayback(recording, offset: offset)
@@ -2012,18 +2044,18 @@ public final class WatchWallAppModel {
     }
 
     private func resetPlaybackPresentation() {
+        stopPlaybackProgressPolling()
         invalidatePlaybackCompletion()
         mockPlayback?.cancel()
         mockPlayback = nil
         activePlaybackRecording = nil
-        playbackFirstPtsUs = nil
-        playbackPtsOffsetMs = 0
         sdPlaybackState = .idle
         sdPlaybackStartOffsetMs = 0
         sdPlaybackElapsedMs = 0
     }
 
     private func invalidatePlaybackCompletion() {
+        stopPlaybackProgressPolling()
         playbackGeneration &+= 1
         playbackEndGeneration = nil
         completedPlaybackMediaDurationMs = nil
@@ -2105,6 +2137,7 @@ public final class WatchWallAppModel {
         }
         activeSdPlaybackSession = session
         sdPlaybackState = .playing
+        startPlaybackProgressPolling()
         subscriptionTarget[subscription] = .sdPlayback(sessionId: session.sessionId)
         for frame in frames {
             guard subscriptionTarget[subscription] != nil else { break }
@@ -2155,6 +2188,7 @@ public final class WatchWallAppModel {
                     streamId: streamId, startedAtMs: Self.nowMs()
                 )
                 self?.sdPlaybackState = .playing
+                self?.startPlaybackProgressPolling()
                 for await packet in packets {
                     guard let self, self.playbackGeneration == expectedGeneration, !Task.isCancelled else { return }
                     let frame = try MediaFrame.decode(packet)
@@ -2182,20 +2216,50 @@ public final class WatchWallAppModel {
         mockPlayback = MockStream(id: id, player: player, task: task)
     }
 
-    private func renderPlaybackFrame(_ frame: MediaFrame) {
-        if frame.header.codec.isVideo, frame.header.flags.isDiscontinuity {
-            playbackFirstPtsUs = nil
-            playbackPtsOffsetMs = sdPlaybackElapsedMs
-        }
-        let frameCount = sdDecoderStats.framesDecoded
-        sdVideoController.enqueue(frame: frame)
-        guard sdDecoderStats.framesDecoded > frameCount,
-              let ptsUs = sdDecoderStats.lastPtsUs else { return }
-        if playbackFirstPtsUs == nil { playbackFirstPtsUs = ptsUs }
-        guard let first = playbackFirstPtsUs, ptsUs >= first else { return }
+    private func applySdPlaybackElapsed(_ elapsed: UInt64) {
         let duration = activePlaybackRecording?.durationMs ?? UInt64.max
-        let elapsed = min((ptsUs - first) / 1_000, duration - playbackPtsOffsetMs)
-        sdPlaybackElapsedMs = max(sdPlaybackElapsedMs, playbackPtsOffsetMs + elapsed)
+        let remaining = duration >= sdPlaybackStartOffsetMs ? duration - sdPlaybackStartOffsetMs : 0
+        let next = sdPlaybackStartOffsetMs + min(elapsed, remaining)
+        if sdPlaybackElapsedMs != next { sdPlaybackElapsedMs = next }
+    }
+
+    public func refreshSdPlaybackElapsed() {
+        guard sdPlaybackState == .playing || sdPlaybackState == .starting,
+              let elapsed = sdVideoController.timedPresentationElapsedMs else { return }
+        applySdPlaybackElapsed(elapsed)
+    }
+
+    private func startPlaybackProgressPolling() {
+        let expectedGeneration = playbackGeneration
+        let interval = playbackProgressInterval
+        let nextTask = Task { [weak self] in
+            while !Task.isCancelled {
+                // Use Task.sleep directly (not injected test clock `self.sleep`) so deterministic
+                // completion-timer tests observing `PlaybackTestClock.pendingDurations` remain isolated.
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self,
+                      self.playbackGeneration == expectedGeneration,
+                      self.sdPlaybackState == .playing || self.sdPlaybackState == .starting
+                else { return }
+                self.refreshSdPlaybackElapsed()
+            }
+        }
+        playbackProgressTask.withLock { task in
+            task?.cancel()
+            task = nextTask
+        }
+    }
+
+    private func stopPlaybackProgressPolling() {
+        playbackProgressTask.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+    }
+
+    private func renderPlaybackFrame(_ frame: MediaFrame) {
+        sdVideoController.enqueue(frame: frame)
+        refreshSdPlaybackElapsed()
     }
 
     private func finishPlaybackMedia(_ frame: MediaFrame, durationMs: UInt64? = nil) {
@@ -2208,15 +2272,25 @@ public final class WatchWallAppModel {
     private func completeTimedPlaybackIfActive() {
         guard playbackEndGeneration == playbackGeneration,
               sdPlaybackState == .playing || sdPlaybackState == .starting else { return }
+        stopPlaybackProgressPolling()
         playbackEndGeneration = nil
-        playbackFirstPtsUs = nil
-        if let completedPlaybackMediaDurationMs { sdPlaybackElapsedMs = completedPlaybackMediaDurationMs }
+        if let completedPlaybackMediaDurationMs {
+            sdPlaybackElapsedMs = completedPlaybackMediaDurationMs
+        } else if let elapsed = sdVideoController.timedPresentationElapsedMs
+            ?? sdVideoController.lastTimedPresentationElapsedMs {
+            applySdPlaybackElapsed(elapsed)
+        }
         completedPlaybackMediaDurationMs = nil
         sdPlaybackState = .ended
     }
 
     private func failTimedPlaybackIfActive(_ message: String) {
         guard sdPlaybackState == .playing || sdPlaybackState == .starting else { return }
+        stopPlaybackProgressPolling()
+        if let elapsed = sdVideoController.timedPresentationElapsedMs
+            ?? sdVideoController.lastTimedPresentationElapsedMs {
+            applySdPlaybackElapsed(elapsed)
+        }
         if let session = activeSdPlaybackSession, let manager, mode == .liveHub {
             subscriptionTarget = subscriptionTarget.filter { $0.value != .sdPlayback(sessionId: session.sessionId) }
             sendPlaybackStop(for: session, manager: manager)
@@ -2226,7 +2300,6 @@ public final class WatchWallAppModel {
         mockPlayback = nil
         playbackControlEOS = nil
         playbackEndGeneration = nil
-        playbackFirstPtsUs = nil
         completedPlaybackMediaDurationMs = nil
         sdPlaybackState = .error(message)
     }

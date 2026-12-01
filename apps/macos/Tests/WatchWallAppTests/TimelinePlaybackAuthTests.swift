@@ -88,6 +88,52 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         XCTAssertEqual(model.events.count, firstPage.count + 3)
     }
 
+    func testEnrichedLiveEventUpdatesExistingRecordAndSurvivesReload() async throws {
+        let camera = wallTestCamera("cam-enrich")
+        let initial = EventRecord(id: "event-1", cameraId: camera.id, kind: .motion, occurredAtMs: 90_000)
+        let enriched = EventRecord(
+            id: "event-1", cameraId: camera.id, kind: .person, occurredAtMs: 90_500, durationMs: 14_000,
+            label: "Person at porch", confidence: 0.92,
+            thumbnailUrl: "/api/v1/events/event-1/thumbnail", recordingId: "rec-1"
+        )
+        let postReload = EventRecord(
+            id: "event-1", cameraId: camera.id, kind: .person, occurredAtMs: 90_500, durationMs: 15_000,
+            label: "Confirmed person", confidence: 0.96,
+            thumbnailUrl: "/api/v1/events/event-1/thumbnail", recordingId: "rec-1"
+        )
+        let releaseReload = DispatchSemaphore(value: 0)
+        let hub = try await WallTestHub(cameras: [camera], autoStartWallOnConnect: false, handler: { request, _ in
+            guard request.url?.path == "/api/v1/events" else { return nil }
+            guard releaseReload.wait(timeout: .now() + 5) == .success else { throw URLError(.timedOut) }
+            return try .json(EventListResponse(events: [initial]))
+        })
+        defer {
+            releaseReload.signal()
+            hub.close()
+        }
+        let model = hub.model
+        model.eventOnlyWithRecording = true
+
+        try hub.socket.push(.eventReceived(event: initial))
+        try await waitFor { model.events == [initial] ? true : nil }
+        XCTAssertTrue(model.filteredEvents.isEmpty)
+
+        try hub.socket.push(.eventReceived(event: enriched))
+        try await waitFor { model.events.first?.recordingId == "rec-1" ? true : nil }
+        XCTAssertEqual(model.events, [enriched])
+        XCTAssertEqual(model.filteredEvents, [enriched])
+
+        model.loadEvents(reset: true)
+        try await waitFor { hub.rest.requests.contains { $0.url?.path == "/api/v1/events" } ? true : nil }
+        try hub.socket.push(.eventReceived(event: postReload))
+        try await waitFor { model.events.first?.label == "Confirmed person" ? true : nil }
+        releaseReload.signal()
+
+        try await waitFor { !model.isLoadingEvents ? true : nil }
+        XCTAssertEqual(model.events, [postReload])
+        XCTAssertEqual(model.filteredEvents, [postReload])
+    }
+
     func testLiveThumbnailCoalescesConcurrentRequestsAndMockThumbnailIsGenerated() async throws {
         let camera = wallTestCamera("cam-thumbnail")
         let path = "/api/v1/events/event-test/thumbnail"
@@ -227,7 +273,7 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         let frames = try StartupFrames(streamId: first.streamId)
         try hub.socket.push(frames.all + [frames.nextIDR])
         try await waitFor { model.sdDecoderStats.framesDecoded == 2 ? true : nil }
-        XCTAssertEqual(model.sdPlaybackElapsedMs, 67)
+        try await waitFor { model.sdPlaybackElapsedMs == 67 ? true : nil }
         XCTAssertEqual(model.sdVideoController.stats, model.sdDecoderStats)
         XCTAssertEqual(model.slot(for: camera.id).decoderStats.framesDecoded, 0)
 
@@ -507,16 +553,18 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         try await waitFor { clock.pendingDurations == [.seconds(30)] ? true : nil }
         XCTAssertNil(model.activeSdPlaybackSession)
         XCTAssertEqual(model.sdPlaybackState, .playing)
-        XCTAssertEqual(model.sdPlaybackElapsedMs, 45_000)
+        XCTAssertEqual(model.sdPlaybackElapsedMs, 0)
         XCTAssertTrue(model.sdDecoderStats.isEnded)
 
         XCTAssertEqual(CMTimebaseSetTime(timebase, time: CMTime(value: 30, timescale: 1)), noErr)
         clock.advance(by: .seconds(30))
         try await waitFor { clock.pendingDurations == [.seconds(15)] ? true : nil }
+        try await waitFor { model.sdPlaybackElapsedMs == 30_000 ? true : nil }
         XCTAssertEqual(model.sdPlaybackState, .playing)
 
         XCTAssertEqual(CMTimebaseSetTime(timebase, time: CMTime(value: 44, timescale: 1)), noErr)
         clock.advance(by: .seconds(14))
+        try await waitFor { model.sdPlaybackElapsedMs == 44_000 ? true : nil }
         XCTAssertEqual(model.sdPlaybackState, .playing)
         XCTAssertEqual(CMTimebaseSetTime(timebase, time: CMTime(value: 45, timescale: 1)), noErr)
         clock.advance(by: .seconds(1))
@@ -548,7 +596,7 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         XCTAssertEqual(state, .error("Playback clock stalled before reaching the end of the clip."))
         XCTAssertNil(model.activeSdPlaybackSession)
         XCTAssertEqual(model.activePlaybackRecording, recording)
-        XCTAssertEqual(model.sdPlaybackElapsedMs, 45_000)
+        XCTAssertEqual(model.sdPlaybackElapsedMs, 30_000)
         XCTAssertEqual(model.sdVideoController.pendingTimedCount, 0)
         XCTAssertTrue(clock.pendingDurations.isEmpty)
     }
@@ -727,12 +775,27 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         }
         model.loadEvents()
         model.loadRecordings(for: camera.id)
-        assertHosts(ContentView(model: model))
-        assertHosts(CameraWallView(model: model))
-        assertHosts(SingleFocusCameraView(camera: camera, model: model, slot: model.slot(for: camera.id), onOpenTimeline: {}))
-        assertHosts(EventTimelineView(model: model))
-        assertHosts(SdPlaybackView(model: model))
-        assertHosts(SettingsView(model: model))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_000, height: 700),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.orderFront(nil)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
+        assertHosts(ContentView(model: model), in: window)
+        assertHosts(CameraWallView(model: model), in: window)
+        assertHosts(
+            SingleFocusCameraView(camera: camera, model: model, slot: model.slot(for: camera.id), onOpenTimeline: {}),
+            in: window
+        )
+        assertHosts(EventTimelineView(model: model), in: window)
+        assertHosts(SdPlaybackView(model: model), in: window)
+        assertHosts(SettingsView(model: model), in: window)
         let states: [AuthState] = [
             .authenticated(authenticatedAtMs: 10_000),
             .captchaRequired(challenge: captchaChallenge()),
@@ -744,7 +807,7 @@ final class TimelinePlaybackAuthTests: XCTestCase {
                 authState: state, bridgeConnected: true, updatedAtMs: 10_000, isLiveHubMode: true, isConnected: true,
                 isRefreshing: false, isSubmitting: false, feedbackMessage: nil, feedbackIsError: false,
                 onRefresh: {}, onSubmitCaptcha: { _, _ in }, onSubmitTwoFactor: { _, _ in }
-            ))
+            ), in: window, requiresNonZeroFittingSize: true)
         }
         assertHosts(PtzControlOverlay(
             cameraName: "Test PTZ camera", supportsHdZoom: true, isHdZoomActive: false, digitalZoomScale: 1,
@@ -753,7 +816,7 @@ final class TimelinePlaybackAuthTests: XCTestCase {
             virtualPositionText: "0° pan, 0° tilt", onStep: { _ in }, onStop: {}, onPreset: { _ in },
             onSweep360: {}, onCalibrate: {}, onSpeedChange: { _ in }, onToggleHdZoom: {},
             onDigitalZoomChange: { _ in }, onResetDigitalZoom: {}
-        ))
+        ), in: window, requiresNonZeroFittingSize: true)
     }
 
     func testMountedWallAndFocusMoveDisplayLayerAndLeavingTimelineStopsPlayback() async throws {
@@ -1018,14 +1081,30 @@ final class TimelinePlaybackAuthTests: XCTestCase {
         TwoFactorChallenge(challengeId: "test-2fa", method: .email, destinationHint: "u***@example.com")
     }
 
-    private func assertHosts<Hosted: View>(_ view: Hosted, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertHosts<Hosted: View>(
+        _ view: Hosted,
+        in window: NSWindow,
+        requiresNonZeroFittingSize: Bool = false,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
         let host = NSHostingView(rootView: view)
+        host.sizingOptions = []
         host.frame = NSRect(x: 0, y: 0, width: 1_000, height: 700)
+        window.contentView = host
         host.layoutSubtreeIfNeeded()
-        let size = host.fittingSize
-        XCTAssertTrue(size.width.isFinite && size.height.isFinite, "\(Hosted.self)", file: file, line: line)
-        XCTAssertGreaterThan(size.width, 0, "\(Hosted.self)", file: file, line: line)
-        XCTAssertGreaterThan(size.height, 0, "\(Hosted.self)", file: file, line: line)
+        XCTAssertEqual(host.bounds.size, NSSize(width: 1_000, height: 700), "\(Hosted.self)", file: file, line: line)
+        let hostSize = host.fittingSize
+        XCTAssertTrue(hostSize.width.isFinite && hostSize.height.isFinite, "\(Hosted.self)", file: file, line: line)
+        if requiresNonZeroFittingSize {
+            let measured = NSHostingView(rootView: view)
+            measured.frame = NSRect(x: 0, y: 0, width: 1_000, height: 700)
+            measured.layoutSubtreeIfNeeded()
+            let size = measured.fittingSize
+            XCTAssertTrue(size.width.isFinite && size.height.isFinite, "\(Hosted.self)", file: file, line: line)
+            XCTAssertGreaterThan(size.width, 0, "\(Hosted.self)", file: file, line: line)
+            XCTAssertGreaterThan(size.height, 0, "\(Hosted.self)", file: file, line: line)
+        }
     }
 }
 

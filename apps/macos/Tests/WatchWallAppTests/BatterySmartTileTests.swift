@@ -251,6 +251,56 @@ final class BatterySmartTileTests: XCTestCase {
         XCTAssertEqual(slot.batteryRemainingSleepSeconds, Int(model.effectiveBatteryIdleTimeoutSecs(for: camera)))
     }
 
+    func testEnrichedEventUpdateDoesNotRewakeOrExtendBatteryCamera() async throws {
+        let camera = batteryCamera("cam-porch-solar", timeout: 12)
+        let clock = BatteryTestClock()
+        let hub = try await WallTestHub(cameras: [camera], sleep: { try await clock.sleep(for: $0) }, handler: { request, _ in
+            guard request.url?.path == "/api/v1/events" else { return nil }
+            return try .json(EventListResponse(events: []))
+        })
+        defer { hub.close() }
+
+        let initial = EventRecord(id: "event-enrich", cameraId: camera.id, kind: .motion, occurredAtMs: 50_000)
+        try await deliver(initial, to: hub)
+        try await hub.activate(camera, streamId: 61, idleTimeoutSecs: 12)
+        let slot = hub.model.slot(for: camera.id)
+        try hub.socket.push(StartupFrames(streamId: 61).all)
+        try await waitFor { slot.batteryRemainingSleepSeconds == 12 ? true : nil }
+        let originalDeadline = try XCTUnwrap(slot.batterySleepDeadline)
+        try await waitFor { clock.pendingDuration == .seconds(1) ? true : nil }
+        clock.advance()
+        try await waitFor { slot.batteryRemainingSleepSeconds == 11 ? true : nil }
+
+        let enriched = EventRecord(
+            id: initial.id, cameraId: camera.id, kind: .person, occurredAtMs: 50_000, durationMs: 18_000,
+            label: "Delivery", thumbnailUrl: "/api/v1/events/\(initial.id)/thumbnail",
+            recordingId: "clip-1"
+        )
+        try hub.socket.push(.eventReceived(event: enriched))
+        try await waitFor { hub.model.events.first?.recordingId == "clip-1" ? true : nil }
+        XCTAssertEqual(hub.model.events.filter { $0.id == initial.id }, [enriched])
+        XCTAssertEqual(slot.batteryRemainingSleepSeconds, 11)
+        XCTAssertEqual(slot.batterySleepDeadline, originalDeadline)
+
+        hub.model.sleepBatteryCamera(camera.id)
+        _ = try await hub.requestId(for: .unsubscribeStream(cameraId: camera.id, streamId: 61))
+        assertSleeping(slot)
+
+        hub.model.eventFilterCameraId = "cam-other"
+        hub.model.loadEvents(reset: true)
+        try await waitFor { !hub.model.isLoadingEvents && hub.model.events.isEmpty ? true : nil }
+
+        let postReloadUpdate = EventRecord(
+            id: initial.id, cameraId: camera.id, kind: .person, occurredAtMs: 50_000, durationMs: 20_000,
+            label: "Delivery updated", thumbnailUrl: "/api/v1/events/\(initial.id)/thumbnail",
+            recordingId: "clip-1"
+        )
+        try await deliver(postReloadUpdate, to: hub)
+        assertSleeping(slot)
+        XCTAssertEqual(hub.model.events.filter { $0.id == initial.id }, [postReloadUpdate])
+        XCTAssertEqual(hub.socket.subscribedCameraIds, [camera.id])
+    }
+
     private func assertSleeping(_ slot: CameraStreamSlot, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertFalse(slot.isBatteryAwake, file: file, line: line)
         XCTAssertNil(slot.batteryWakeReason, file: file, line: line)

@@ -70,6 +70,7 @@ public final class VideoLayerController {
     public var onTimedPlaybackCompleted: (() -> Void)?
     public var onTimedPlaybackFailed: ((String) -> Void)?
     public var stats: VideoDecoderStats { pipeline.stats }
+    public private(set) var lastTimedPresentationElapsedMs: UInt64?
     public var videoGravity: AVLayerVideoGravity {
         get { displayLayer.videoGravity }
         set { displayLayer.videoGravity = newValue }
@@ -95,6 +96,8 @@ public final class VideoLayerController {
     private var isWaitingForMediaData = false
     private var needsTimebaseAnchor = true
     private var lastTimedPts: CMTime?
+    private var timedSegmentAnchorPts: CMTime?
+    private var timedSegmentBaseSeconds: Double = 0
     private struct ObservedFailureState: Sendable {
         var sessionGeneration: UInt64 = 0
         var hasActiveTimedMedia = false
@@ -289,9 +292,34 @@ public final class VideoLayerController {
         onStatsUpdate?(stats)
     }
 
+    public var timedPresentationElapsedMs: UInt64? {
+        guard timingMode == .timedPresentation,
+              timedSegmentAnchorPts != nil || timedSegmentBaseSeconds > 0 else { return nil }
+        let totalSeconds = timedSegmentBaseSeconds + currentTimedSegmentElapsedSeconds
+        guard totalSeconds.isFinite, totalSeconds >= 0 else { return nil }
+        return UInt64((totalSeconds * 1_000.0).rounded(.down))
+    }
+
+    private var currentTimedSegmentElapsedSeconds: Double {
+        guard let anchor = timedSegmentAnchorPts,
+              let current = currentTimedTime?() ?? displayLayer.controlTimebase.map(CMTimebaseGetTime),
+              anchor.isValid, current.isValid else { return 0 }
+        let effectiveCurrent: CMTime
+        if let lastTimedPts, lastTimedPts.isValid, CMTimeCompare(current, lastTimedPts) > 0 {
+            effectiveCurrent = lastTimedPts
+        } else {
+            effectiveCurrent = current
+        }
+        let delta = CMTimeGetSeconds(CMTimeSubtract(effectiveCurrent, anchor))
+        return delta.isFinite && delta > 0 ? delta : 0
+    }
+
     public func flushAndReset(removingDisplayedImage: Bool = true) {
         advancePlaybackSessionGeneration()
         hasUnrecoveredTimedFailure = false
+        timedSegmentAnchorPts = nil
+        timedSegmentBaseSeconds = 0
+        lastTimedPresentationElapsedMs = nil
         flushRenderer(removingDisplayedImage: removingDisplayedImage)
         pipeline.reset()
         onStatsUpdate?(stats)
@@ -312,6 +340,7 @@ public final class VideoLayerController {
             lastAcceptedTimedFormat = format
             lastAcceptedTimedPts = pts
             hasUnrecoveredTimedFailure = false
+            lastTimedPresentationElapsedMs = nil
             markActiveTimedMedia()
             enqueueTimedSample(sample)
         } else {
@@ -327,6 +356,7 @@ public final class VideoLayerController {
             lastAcceptedTimedFormat = format
             lastAcceptedTimedPts = pts
             hasUnrecoveredTimedFailure = false
+            lastTimedPresentationElapsedMs = nil
             markActiveTimedMedia()
             ensureMediaDataDrain()
         }
@@ -339,9 +369,12 @@ public final class VideoLayerController {
     private func enqueueTimedSample(_ sample: CMSampleBuffer) {
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
         lastTimedPts = pts
-        if needsTimebaseAnchor, let timebase = displayLayer.controlTimebase {
-            CMTimebaseSetTime(timebase, time: pts)
-            CMTimebaseSetRate(timebase, rate: 1.0)
+        if needsTimebaseAnchor {
+            timedSegmentAnchorPts = pts
+            if let timebase = displayLayer.controlTimebase {
+                CMTimebaseSetTime(timebase, time: pts)
+                CMTimebaseSetRate(timebase, rate: 1.0)
+            }
             needsTimebaseAnchor = false
         }
         renderer.enqueue(sample)
@@ -402,6 +435,8 @@ public final class VideoLayerController {
     }
 
     private func recoverTimedRenderer() {
+        timedSegmentBaseSeconds += currentTimedSegmentElapsedSeconds
+        timedSegmentAnchorPts = nil
         clearTimedQueue()
         rendererFailureFlushPending = true
         hasUnrecoveredTimedFailure = true
@@ -466,6 +501,9 @@ public final class VideoLayerController {
             failTimedPlayback("Video renderer failed while finishing playback.")
             return
         }
+        lastTimedPresentationElapsedMs = timedPresentationElapsedMs
+        timedSegmentAnchorPts = nil
+        timedSegmentBaseSeconds = 0
         timedCompletionTask?.cancel()
         timedCompletionTask = nil
         timedEndReached = false
@@ -478,6 +516,9 @@ public final class VideoLayerController {
     private func failTimedPlayback(_ message: String) {
         advancePlaybackSessionGeneration()
         hasUnrecoveredTimedFailure = false
+        lastTimedPresentationElapsedMs = timedPresentationElapsedMs
+        timedSegmentAnchorPts = nil
+        timedSegmentBaseSeconds = 0
         flushRenderer(removingDisplayedImage: false)
         onTimedPlaybackFailed?(message)
     }
@@ -503,6 +544,10 @@ public final class VideoLayerController {
     }
 
     private func flushRenderer(removingDisplayedImage: Bool) {
+        if timingMode == .timedPresentation {
+            timedSegmentBaseSeconds += currentTimedSegmentElapsedSeconds
+            timedSegmentAnchorPts = nil
+        }
         clearTimedQueue()
         rendererFailureFlushPending = false
         renderer.flush(removingDisplayedImage: removingDisplayedImage, completionHandler: nil)
