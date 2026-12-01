@@ -238,7 +238,11 @@ export class BridgeService {
 
   private async dispose(): Promise<void> {
     try {
-      await this.stopActiveStreams("shutdown");
+      const [streams] = await Promise.allSettled([
+        this.stopActiveStreams("shutdown"),
+        this.ptzHandler.stopAll(),
+      ]);
+      if (streams.status === "rejected") throw streams.reason;
     } finally {
       this.ptzHandler.dispose();
       this.p2pStreamManager.dispose();

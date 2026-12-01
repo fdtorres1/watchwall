@@ -30,13 +30,15 @@ export async function startBridgeFromEnv(env?: NodeJS.ProcessEnv) {
   const config = loadConfig(env);
   const logger = createLogger({ level: config.logLevel });
   const sessionStore = new SessionStore({ dataDir: config.dataDir });
-  const savedSession = await sessionStore.load().catch(() => {
-    logger.warn("Saved Eufy session is unreadable and will be ignored");
-    return null;
-  });
-  const accountHash = config.eufyUsername ? computeAccountHash(config.eufyUsername) : undefined;
-  const persistentData = accountHash === undefined || accountHash === savedSession?.accountHash
-    ? savedSession?.persistentData : undefined;
+  let persistentData: string | undefined;
+  if (config.eufyUsername && config.eufyPassword) {
+    const savedSession = await sessionStore.load().catch(() => {
+      logger.warn("Saved Eufy session is unreadable and will be ignored");
+      return null;
+    });
+    const accountHash = computeAccountHash(config.eufyUsername);
+    if (savedSession?.accountHash === accountHash) persistentData = savedSession.persistentData;
+  }
   const adapter = new EufySecurityAdapter({
     username: config.eufyUsername ?? "",
     password: config.eufyPassword ?? "",

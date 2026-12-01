@@ -5,6 +5,7 @@ import { request as httpRequest } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { WebSocket } from "ws";
@@ -557,6 +558,41 @@ test("last-client disconnect stops both stream types and IPC shutdown flushes th
   assert.equal(adapter.listenerCount("sdPlaybackStarted"), 0);
   await assert.rejects(fetch(`${address.httpUrl}/health`));
   assertPrivate([...first.wireText, ...second.wireText, ...client.wireText], logs);
+});
+
+test("IPC shutdown waits for a bounded PTZ move to stop before closing the adapter", { timeout: 7_000 }, async (t) => {
+  const { adapter, server, service } = await fixture(t);
+  const calls: string[] = [];
+  const stopPanTilt = adapter.stopPanTilt.bind(adapter);
+  adapter.stopPanTilt = async (serial) => {
+    calls.push("stop started");
+    await nextTurn();
+    await stopPanTilt(serial);
+    calls.push("stop finished");
+  };
+  const closeAdapter = adapter.close.bind(adapter);
+  adapter.close = async () => {
+    calls.push("close started");
+    await closeAdapter();
+    calls.push("close finished");
+  };
+
+  await service.start();
+  const client = connect(t, (await server.start()).wsUrl);
+  const { cameras } = await client.nextMessage("ready");
+  const cameraId = cameras?.find(({ power_mode }) => power_mode === "wired")?.id;
+  assert.ok(cameraId);
+  client.send({
+    type: "ptz_command", camera_id: cameraId, command: { action: "step", direction: "left", duration_ms: 5000 },
+  }, "move");
+  assert.equal((await client.nextMessage("ptz_result", "move")).result.accepted, true);
+  assert.deepEqual(calls, []);
+
+  const closed = once(client.ws, "close");
+  client.send({ type: "shutdown" });
+  assert.equal((await closed)[0], 1001);
+  assert.deepEqual(adapter.stopPanTiltCalls, [wired.serial]);
+  assert.deepEqual(calls, ["stop started", "stop finished", "close started", "close finished"]);
 });
 
 test("entrypoint starts and stops an unconfigured bridge", { timeout: 7_000 }, async (t) => {

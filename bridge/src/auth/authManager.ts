@@ -240,9 +240,15 @@ export class AuthManager {
     this.adapter.on("persistentData", this.onPersistentData);
   }
 
-  /** Loads any saved session and, when credentials or a usable session exist, connects. */
+  /** Connects with configured credentials and restores matching saved-session metadata. */
   async start(): Promise<AuthState> {
     if (this.disposed) return this.state;
+
+    const hasCredentials = this.username !== undefined && this.password !== undefined;
+    if (!hasCredentials) {
+      this.setState({ state: "unconfigured" });
+      return this.state;
+    }
 
     let saved: SessionRecord | null = null;
     try {
@@ -254,21 +260,12 @@ export class AuthManager {
       });
     }
 
-    let savedUsable = saved?.persistentData !== undefined && saved.persistentData !== "";
-    // Matches index.ts: a saved session without a matching account hash is not reused
-    // when this process is configured for a specific account.
-    if (savedUsable && this.accountHash !== undefined && saved?.accountHash !== this.accountHash) {
-      this.logger.info("Saved Eufy session belongs to a different account and will be ignored");
-      savedUsable = false;
-    }
-    if (savedUsable && saved?.sessionExpiresAtMs !== undefined) {
-      this.sessionExpiresAtMs = saved.sessionExpiresAtMs;
-    }
-
-    const hasCredentials = this.username !== undefined && this.password !== undefined;
-    if (!hasCredentials && !savedUsable) {
-      this.setState({ state: "unconfigured" });
-      return this.state;
+    if (saved?.persistentData) {
+      if (saved.accountHash === this.accountHash) {
+        this.sessionExpiresAtMs = saved.sessionExpiresAtMs ?? this.sessionExpiresAtMs;
+      } else {
+        this.logger.info("Saved Eufy session belongs to a different account and will be ignored");
+      }
     }
 
     this.setState({ state: "connecting" });

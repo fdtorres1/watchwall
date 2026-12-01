@@ -13,6 +13,9 @@ export interface PtzHandlerOptions {
 }
 
 interface Step {
+  serial: string;
+  starting?: Promise<void>;
+  stopping?: Promise<void>;
   timer?: NodeJS.Timeout;
 }
 
@@ -65,22 +68,22 @@ export class PtzHandler {
       return;
     }
 
-    const step: Step = {};
+    const step: Step = { serial };
     this.steps.set(cameraId, step);
     try {
-      await adapter.panAndTilt(serial, command.direction, { durationMs, speed });
+      step.starting = adapter.panAndTilt(serial, command.direction, { durationMs, speed });
+      await step.starting;
     } catch (error) {
       if (this.steps.get(cameraId) === step) this.steps.delete(cameraId);
       throw error;
+    } finally {
+      step.starting = undefined;
     }
     if (this.steps.get(cameraId) === step) {
       step.timer = setTimeout(async () => {
-        this.steps.delete(cameraId);
-        try {
-          await adapter.stopPanTilt(serial);
-        } catch {
-          if (!this.disposed) this.options.logger.debug("Could not stop PTZ step", { cameraId });
-        }
+        step.stopping = this.stopStep(cameraId, serial);
+        await step.stopping;
+        if (this.steps.get(cameraId) === step) this.steps.delete(cameraId);
       }, Math.min(durationMs, maxStepDurationMs));
     }
   }
@@ -88,6 +91,26 @@ export class PtzHandler {
   private clearStep(cameraId: string): void {
     clearTimeout(this.steps.get(cameraId)?.timer);
     this.steps.delete(cameraId);
+  }
+
+  private async stopStep(cameraId: string, serial: string): Promise<void> {
+    try {
+      await this.options.adapter.stopPanTilt(serial);
+    } catch {
+      if (!this.disposed) this.options.logger.debug("Could not stop PTZ step", { cameraId });
+    }
+  }
+
+  async stopAll(): Promise<void> {
+    const active = [...this.steps];
+    for (const [cameraId] of active) this.clearStep(cameraId);
+
+    await Promise.allSettled(active.map(async ([cameraId, step]) => {
+      if (step.stopping) return step.stopping;
+      // The adapter can send the move after asynchronous station setup.
+      if (step.starting) await step.starting.catch(() => {});
+      await this.stopStep(cameraId, step.serial);
+    }));
   }
 
   dispose(): void {

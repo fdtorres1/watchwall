@@ -279,3 +279,66 @@ test("PTZ disposal during a slow command prevents a late timer", async () => {
   await delay(20);
   assert.deepEqual(calls, []);
 });
+
+test("PTZ stopAll immediately stops a bounded move and clears its timer", async (t) => {
+  const { calls, wiredId, ptz } = fixture();
+  t.after(() => ptz.dispose());
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 5000 });
+  const stopping = ptz.stopAll();
+  assert.deepEqual(calls.at(-1), ["halt", syntheticWired]);
+  await stopping;
+  await delay(25); // The fixture caps the safety timer at 10 ms.
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 5000, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});
+
+test("PTZ stopAll waits for an in-flight move before stopping it", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture();
+  t.after(() => ptz.dispose());
+  let complete!: () => void;
+  const gate = new Promise<void>((resolve) => { complete = resolve; });
+  const panAndTilt = adapter.panAndTilt;
+  adapter.panAndTilt = async (...args) => {
+    await gate;
+    await panAndTilt(...args);
+  };
+  const step = ptz.execute(wiredId, { action: "step", direction: "up", duration_ms: 5000 });
+  const stopping = ptz.stopAll();
+  assert.deepEqual(calls, []);
+  complete();
+  await Promise.all([step, stopping]);
+  await delay(25);
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "up", { durationMs: 5000, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});
+
+test("PTZ stopAll waits for a stop already sent by the safety timer", { timeout: 2_000 }, async (t) => {
+  const { adapter, events, calls, wiredId, ptz } = fixture();
+  t.after(() => ptz.dispose());
+  let completeStop!: () => void;
+  const gate = new Promise<void>((resolve) => { completeStop = resolve; });
+  const stopPanTilt = adapter.stopPanTilt;
+  adapter.stopPanTilt = async (serial) => {
+    events.emit("halt-started");
+    await gate;
+    await stopPanTilt(serial);
+  };
+
+  const stopStarted = once(events, "halt-started");
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 5000 });
+  await stopStarted;
+  let stopped = false;
+  const stopping = ptz.stopAll().then(() => { stopped = true; });
+  try {
+    await nextTurn();
+    assert.equal(stopped, false);
+  } finally {
+    completeStop();
+  }
+  await stopping;
+  assert.deepEqual(calls.filter(([action]) => action === "halt"), [["halt", syntheticWired]]);
+});

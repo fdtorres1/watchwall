@@ -97,42 +97,48 @@ describe("AuthManager", () => {
     assert.equal(state.state === "authenticated" && state.authenticated_at_ms, clock.ms);
   });
 
-  it("connects from a saved session without credentials", async () => {
-    const { manager, adapter, sessionStore } = makeEnv();
-    await sessionStore.save({
-      persistentData: "opaque",
-      updatedAtMs: 1,
-      sessionExpiresAtMs: 1_900_000_000_000,
+  for (const [missing, credentials] of [
+    ["username", { password: PASSWORD }],
+    ["password", { username: EMAIL }],
+  ] as const) {
+    it(`ignores a saved session without a ${missing}`, async () => {
+      const { manager, adapter, sessionStore } = makeEnv(credentials);
+      await sessionStore.save({
+        persistentData: "opaque",
+        accountHash: computeAccountHash(EMAIL),
+        updatedAtMs: 1,
+        sessionExpiresAtMs: 1_900_000_000_000,
+      });
+      assert.deepEqual(await manager.start(), { state: "unconfigured" });
+      assert.equal(adapter.connectCalls.length, 0);
     });
-    const state = await manager.start();
-    assert.equal(adapter.connectCalls.length, 1);
-    assert.deepEqual(state, {
-      state: "authenticated",
-      authenticated_at_ms: 1_700_000_000_000,
-      session_expires_at_ms: 1_900_000_000_000,
-    });
-  });
+  }
 
   it("ignores a saved session that belongs to a different account", async () => {
-    const { manager, adapter, sessionStore } = makeEnv({ username: EMAIL }); // no password
+    const { manager, adapter, sessionStore } = makeEnv({ username: EMAIL, password: PASSWORD });
     await sessionStore.save({
       persistentData: "opaque",
       accountHash: computeAccountHash("someone-else@example.com"),
       updatedAtMs: 1,
+      sessionExpiresAtMs: 1_900_000_000_000,
     });
-    assert.deepEqual(await manager.start(), { state: "unconfigured" });
-    assert.equal(adapter.connectCalls.length, 0);
+    assert.deepEqual(await manager.start(), { state: "authenticated", authenticated_at_ms: 1_700_000_000_000 });
+    assert.equal(adapter.connectCalls.length, 1);
   });
 
   it("accepts a saved session whose account hash matches", async () => {
-    const { manager, adapter, sessionStore } = makeEnv({ username: EMAIL });
+    const { manager, adapter, sessionStore } = makeEnv({ username: EMAIL, password: PASSWORD });
     await sessionStore.save({
       persistentData: "opaque",
       accountHash: computeAccountHash(EMAIL),
       updatedAtMs: 1,
+      sessionExpiresAtMs: 1_900_000_000_000,
     });
-    const state = await manager.start();
-    assert.equal(state.state, "authenticated");
+    assert.deepEqual(await manager.start(), {
+      state: "authenticated",
+      authenticated_at_ms: 1_700_000_000_000,
+      session_expires_at_ms: 1_900_000_000_000,
+    });
     assert.equal(adapter.connectCalls.length, 1);
   });
 
@@ -231,7 +237,9 @@ describe("AuthManager", () => {
     assert.ok(saved?.persistentData?.includes(PERSISTENT_BLOB_MARKER));
     assert.equal((await stat(sessionStore.getFilePath())).mode & 0o777, 0o600);
 
-    const fresh = makeEnv({ dataDir: path.dirname(sessionStore.getFilePath()) });
+    const fresh = makeEnv({
+      username: EMAIL, password: PASSWORD, dataDir: path.dirname(sessionStore.getFilePath()),
+    });
     const restored = await fresh.manager.start();
     assert.deepEqual(restored, {
       state: "authenticated",
