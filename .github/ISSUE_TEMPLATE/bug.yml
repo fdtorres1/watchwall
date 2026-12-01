@@ -1,0 +1,18 @@
+name: Bug Report
+description: Report a defect in watchwall-hub, the Eufy sidecar bridge, or the macOS viewer app
+title: "[bug] "
+labels: ["type:bug", "status:ready"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Environment
+      description: Include Mac architecture (Apple Silicon / Intel), macOS version, camera model (generic), and sanitized logs (never include credentials, serials, or personal hostnames).
+    validations:
+      required: true

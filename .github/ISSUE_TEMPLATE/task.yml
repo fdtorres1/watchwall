@@ -1,0 +1,11 @@
+name: Task / Chore
+description: Maintenance, infra, docs, or packaging task
+title: "[chore] "
+labels: ["type:chore", "status:ready"]
+body:
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & Done Criteria
+    validations:
+      required: true

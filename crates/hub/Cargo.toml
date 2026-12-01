@@ -1,0 +1,11 @@
+[package]
+name = "watchwall-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Always-on Rust media hub and RTSP/WebSocket fan-out server for WatchWall"
+
+[dependencies]
+watchwall-protocol = { path = "../protocol" }

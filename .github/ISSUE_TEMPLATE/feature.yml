@@ -1,0 +1,27 @@
+name: Feature / Slice
+description: Propose or track a scoped feature slice in WatchWall
+title: "[feat] "
+labels: ["type:feature", "status:ready"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What capability should exist when this issue closes?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete, verifiable checklist items.
+      placeholder: |
+        - [ ] Behavior 1
+        - [ ] Tests and checks pass via `./scripts/ssd-run`
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Technical Notes & Boundaries
+      description: Affected crates/apps, dependencies, and public-repo privacy boundaries (no secrets, serials, or personal hostnames).

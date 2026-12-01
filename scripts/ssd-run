@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if git rev-parse --git-common-dir >/dev/null 2>&1; then
+  GIT_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
+  MAIN_ROOT="$(dirname "$GIT_COMMON_DIR")"
+else
+  MAIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fi
+
+_PRESET_REQUIRED_VOLUME="${WATCHWALL_REQUIRED_VOLUME-}"
+_HAS_PRESET_REQUIRED_VOLUME="${WATCHWALL_REQUIRED_VOLUME+set}"
+
+if [ -f "$MAIN_ROOT/.watchwall-local.env" ]; then
+  set -a
+  # shellcheck source=/dev/null
+  source "$MAIN_ROOT/.watchwall-local.env"
+  set +a
+fi
+
+if [ "$_HAS_PRESET_REQUIRED_VOLUME" = "set" ]; then
+  WATCHWALL_REQUIRED_VOLUME="$_PRESET_REQUIRED_VOLUME"
+fi
+
+if [ -n "${WATCHWALL_REQUIRED_VOLUME:-}" ]; then
+  if [ ! -d "$WATCHWALL_REQUIRED_VOLUME" ]; then
+    echo "error: required build volume $WATCHWALL_REQUIRED_VOLUME is not mounted; refusing to write build artifacts to system disk." >&2
+    exit 1
+  fi
+  case "$MAIN_ROOT" in
+    "$WATCHWALL_REQUIRED_VOLUME"/*) ;;
+    *)
+      echo "error: repository root ($MAIN_ROOT) is not under required volume $WATCHWALL_REQUIRED_VOLUME." >&2
+      exit 1
+      ;;
+  esac
+fi
+
+LOCAL_DIR="${WATCHWALL_BUILD_ROOT:-$MAIN_ROOT/local}"
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$LOCAL_DIR/target}"
+export TMPDIR="$LOCAL_DIR/tmp"
+export npm_config_cache="$LOCAL_DIR/cache/npm"
+export PNPM_STORE_DIR="$LOCAL_DIR/cache/pnpm-store"
+export XCODE_DERIVED_DATA_PATH="$LOCAL_DIR/xcode/DerivedData"
+export SWIFTPM_CACHE_PATH="$LOCAL_DIR/swiftpm/cache"
+export SWIFTPM_SCRATCH_PATH="$LOCAL_DIR/swiftpm/build"
+export CLANG_MODULE_CACHE_PATH="$LOCAL_DIR/clang-module-cache"
+
+if [ -z "${DEVELOPER_DIR:-}" ] && [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
+
+mkdir -p \
+  "$CARGO_TARGET_DIR" \
+  "$TMPDIR" \
+  "$npm_config_cache" \
+  "$PNPM_STORE_DIR" \
+  "$XCODE_DERIVED_DATA_PATH" \
+  "$SWIFTPM_CACHE_PATH" \
+  "$SWIFTPM_SCRATCH_PATH" \
+  "$CLANG_MODULE_CACHE_PATH" \
+  "$LOCAL_DIR/data"
+
+if [ "$#" -eq 0 ]; then
+  echo "usage: ./scripts/ssd-run <command> [args...]" >&2
+  exit 2
+fi
+
+exec "$@"

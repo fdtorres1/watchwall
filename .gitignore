@@ -1,0 +1,28 @@
+# Local shared build artifacts, caches, temp files, and runtime data
+local/
+
+# Local environment and machine-specific storage guards (never commit)
+.env
+.watchwall-local.env
+
+# Rust
+/target/
+**/*.rs.bk
+
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserdata
+*.xcworkspace
+
+# Node / TypeScript bridge
+node_modules/
+bridge/dist/
+bridge/data/
+
+# OS & database/logs
+.DS_Store
+*.log
+*.sqlite
+*.sqlite-*

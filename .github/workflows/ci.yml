@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Rust fmt, clippy & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+      # Future bridge hook (activates automatically once Issue #4 adds bridge/package.json)
+      - name: Setup Node for Eufy sidecar bridge
+        if: hashFiles('bridge/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: bridge/package-lock.json
+      - name: Build and test Eufy sidecar bridge
+        if: hashFiles('bridge/package.json') != ''
+        working-directory: bridge
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build --if-present
+          npm test --if-present
+
+  # Future macOS Universal SwiftUI hook (enable in Issue #6 when apps/macos/Package.swift lands):
+  # macos:
+  #   name: SwiftUI Universal Build & Test
+  #   runs-on: macos-15
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - run: swift test --package-path apps/macos
