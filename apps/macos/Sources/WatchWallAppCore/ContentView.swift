@@ -1,8 +1,10 @@
+import AppKit
 import SwiftUI
 import WatchWallProtocol
 
 public struct ContentView: View {
     @Bindable var model: WatchWallAppModel
+    @Environment(\.openWindow) private var openWindow
     @State private var showingHubSheet = false
 
     public init(model: WatchWallAppModel) {
@@ -32,6 +34,12 @@ public struct ContentView: View {
             }
             .navigationTitle(model.workspaceSection == .wall ? "Camera Wall" : "Event Timeline")
             .toolbar { workspaceToolbar }
+        }
+        .onAppear {
+            model.openMainWindowHandler = { [openWindow] in
+                NSApplication.shared.activate()
+                openWindow(id: "main")
+            }
         }
         .focusedSceneValue(\.watchWallSettingsAction, { showingHubSheet = true })
         .sheet(isPresented: $showingHubSheet) {

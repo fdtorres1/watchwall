@@ -97,6 +97,14 @@ struct SingleFocusCameraView: View {
                     .accessibilityLabel("PTZ keyboard shortcuts active")
             }
 
+            Button {
+                model.openPiP(camera.id)
+            } label: {
+                Label("PiP", systemImage: "pip.enter")
+            }
+            .help("Pop out this camera in a floating Picture in Picture window")
+            .accessibilityLabel("Picture in Picture")
+
             Button(action: onOpenTimeline) {
                 Label("Events & SD", systemImage: "clock.arrow.circlepath")
             }

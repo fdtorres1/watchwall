@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.watchwall.hub</string>
+    <key>UserName</key>
+    <string>__RUN_AS_USER__</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__INSTALL_PREFIX__/bin/watchwall-hub-launcher</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__INSTALL_PREFIX__</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>WATCHWALL_ENV_FILE</key>
+        <string>__ENV_FILE__</string>
+        <key>WATCHWALL_HUB_BIN</key>
+        <string>__INSTALL_PREFIX__/bin/watchwall-hub</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ExitTimeOut</key>
+    <integer>15</integer>
+    <key>ProcessType</key>
+    <string>Standard</string>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/watchwall-hub.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/watchwall-hub.stderr.log</string>
+</dict>
+</plist>

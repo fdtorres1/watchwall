@@ -5,6 +5,7 @@ import WatchWallAppCore
 @main
 struct WatchWallApp: App {
     @State private var model = WatchWallAppModel()
+    @State private var runtimeController = CompanionRuntimeController()
     @State private var didAutoStart = false
 
     init() {
@@ -17,6 +18,7 @@ struct WatchWallApp: App {
             ContentView(model: model)
                 .frame(minWidth: 960, minHeight: 600)
                 .onAppear {
+                    runtimeController.start(model: model)
                     NSApplication.shared.activate()
                     if !didAutoStart && model.isMockPreviewMode {
                         didAutoStart = true
@@ -26,6 +28,14 @@ struct WatchWallApp: App {
         }
         .defaultSize(width: 1360, height: 840)
         .commands { WatchWallCommands(model: model) }
+
+        MenuBarExtra {
+            MenuBarQuickPeekView(model: model, runtime: runtimeController)
+        } label: {
+            MenuBarExtraLabel(model: model)
+                .onAppear { runtimeController.start(model: model) }
+        }
+        .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView(model: model)
@@ -57,6 +67,12 @@ private struct WatchWallCommands: Commands {
                 .keyboardShortcut("1")
             Button("Event Timeline") { model.workspaceSection = .timeline }
                 .keyboardShortcut("2")
+            Divider()
+            Button("Toggle Floating PiP") { model.togglePiP() }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+            Button("Toggle Quick-Peek") {
+                if model.isQuickPeekPresented { model.endQuickPeek() } else { model.openQuickPeek() }
+            }
         }
     }
 }
