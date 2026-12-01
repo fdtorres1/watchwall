@@ -20,6 +20,7 @@ DerivedData/
 node_modules/
 bridge/dist/
 bridge/data/
+bridge/persistent.json
 
 # OS & database/logs
 .DS_Store

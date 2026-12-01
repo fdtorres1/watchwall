@@ -47,7 +47,9 @@ mkdir -p \
   "$LOCAL_DIR/swiftpm/cache" \
   "$LOCAL_DIR/swiftpm/build" \
   "$LOCAL_DIR/clang-module-cache" \
-  "$LOCAL_DIR/data"
+  "$LOCAL_DIR/data" \
+  "$LOCAL_DIR/bridge/dist" \
+  "$LOCAL_DIR/bridge/test-out"
 
 CURRENT_ROOT="$(pwd -P)"
 CANONICAL_MAIN_ROOT="$(cd "$MAIN_ROOT" && pwd -P)"
