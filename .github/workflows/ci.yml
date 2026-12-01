@@ -35,10 +35,12 @@ jobs:
           npm run build --if-present
           npm test --if-present
 
-  # Future macOS Universal SwiftUI hook (enable in Issue #6 when apps/macos/Package.swift lands):
-  # macos:
-  #   name: SwiftUI Universal Build & Test
-  #   runs-on: macos-15
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - run: swift test --package-path apps/macos
+  macos:
+    name: SwiftUI Universal Build & Test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Universal macOS package (arm64 + x86_64)
+        run: ./scripts/ssd-run bash -lc 'swift build --package-path apps/macos --arch arm64 --arch x86_64 --scratch-path "$SWIFTPM_SCRATCH_PATH" --cache-path "$SWIFTPM_CACHE_PATH"'
+      - name: Run macOS Swift unit tests
+        run: ./scripts/ssd-run bash -lc 'swift test --package-path apps/macos --scratch-path "$SWIFTPM_SCRATCH_PATH" --cache-path "$SWIFTPM_CACHE_PATH"'
