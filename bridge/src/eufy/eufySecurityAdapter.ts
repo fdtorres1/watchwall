@@ -420,7 +420,7 @@ export class EufySecurityAdapter implements EufyClientAdapter {
   private readonly ptzState = new Map<string, PanTiltDirection>();
 
   private readonly pendingDetections = new Map<string, NodeJS.Immediate>();
-  private readonly recentDetections = new Map<string, number>();
+  private readonly recentDetections = new Map<string, { atMs: number; hasPicture: boolean }>();
   private readonly deviceUpdateTimers = new Map<string, NodeJS.Timeout>();
 
   private readonly pendingQueries = new Map<string, PendingSdQuery>();
@@ -787,17 +787,26 @@ export class EufySecurityAdapter implements EufyClientAdapter {
   // Detection events (device-level + push, de-duplicated)
   // ---------------------------------------------------------------------------
 
-  private isRecentDetection(key: string): boolean {
-    const at = this.recentDetections.get(key);
-    return at !== undefined && Date.now() - at < DETECTION_DEDUPE_WINDOW_MS;
+  private getRecentDetection(key: string): { atMs: number; hasPicture: boolean } | undefined {
+    const entry = this.recentDetections.get(key);
+    if (entry === undefined) return undefined;
+    if (Date.now() - entry.atMs >= DETECTION_DEDUPE_WINDOW_MS) {
+      this.recentDetections.delete(key);
+      return undefined;
+    }
+    return entry;
   }
 
-  private markRecentDetection(key: string): void {
-    this.recentDetections.set(key, Date.now());
+  private markRecentDetection(key: string, hasPicture: boolean): void {
+    const now = Date.now();
+    const existing = this.getRecentDetection(key);
+    this.recentDetections.set(key, {
+      atMs: existing !== undefined ? existing.atMs : now,
+      hasPicture: (existing?.hasPicture ?? false) || hasPicture,
+    });
     if (this.recentDetections.size > DETECTION_DEDUPE_MAX_ENTRIES) {
-      const now = Date.now();
-      for (const [entryKey, at] of this.recentDetections) {
-        if (now - at >= DETECTION_DEDUPE_WINDOW_MS) this.recentDetections.delete(entryKey);
+      for (const [entryKey, entry] of this.recentDetections) {
+        if (now - entry.atMs >= DETECTION_DEDUPE_WINDOW_MS) this.recentDetections.delete(entryKey);
       }
     }
   }
@@ -811,11 +820,11 @@ export class EufySecurityAdapter implements EufyClientAdapter {
     if (!device.isCamera()) return;
     const serial = device.getSerial();
     const key = `${serial}|${kind}`;
-    if (this.pendingDetections.has(key) || this.isRecentDetection(key)) return;
+    if (this.pendingDetections.has(key) || this.getRecentDetection(key) !== undefined) return;
 
     const handle = setImmediate(() => {
       this.pendingDetections.delete(key);
-      this.markRecentDetection(key);
+      this.markRecentDetection(key, false);
       const event: AdapterDeviceEvent = { serial, kind, occurredAtMs: Date.now() };
       if (label !== undefined) event.label = label;
       this.emit("deviceEvent", event);
@@ -836,14 +845,18 @@ export class EufySecurityAdapter implements EufyClientAdapter {
 
     const serial = device.getSerial();
     const key = `${serial}|${kind}`;
+    const hasPicture = message.pic_url !== undefined && message.pic_url !== "";
     const pending = this.pendingDetections.get(key);
     if (pending !== undefined) {
       clearImmediate(pending);
       this.pendingDetections.delete(key);
-    } else if (this.isRecentDetection(key)) {
-      return;
+    } else {
+      const recent = this.getRecentDetection(key);
+      if (recent !== undefined && (!hasPicture || recent.hasPicture)) {
+        return;
+      }
     }
-    this.markRecentDetection(key);
+    this.markRecentDetection(key, hasPicture);
 
     const event: AdapterDeviceEvent = { serial, kind, occurredAtMs: normaliseEventTime(message.event_time) };
     if (kind === "person" && message.person_name !== undefined && message.person_name !== "") {

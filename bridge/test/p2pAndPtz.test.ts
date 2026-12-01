@@ -455,3 +455,28 @@ test("PTZ queue continues cleanly after a failed command on the same camera", as
   await calibrate;
   assert.deepEqual(calls, [["calibrate", syntheticWired]]);
 });
+
+test("PTZ stopAll cancels queued steps before they start after an in-flight move", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture(500, 500);
+  t.after(() => ptz.dispose());
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+  const panAndTilt = adapter.panAndTilt;
+  adapter.panAndTilt = async (...args) => {
+    await gate;
+    await panAndTilt(...args);
+  };
+
+  const first = ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 500 });
+  const second = ptz.execute(wiredId, { action: "step", direction: "right", duration_ms: 500 });
+  const stopping = ptz.stopAll();
+  releaseFirst();
+  await Promise.all([first, stopping]);
+  await assert.rejects(second, withCode("internal"));
+  ptz.dispose();
+  await delay(25);
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 500, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});

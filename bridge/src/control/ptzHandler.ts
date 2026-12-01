@@ -27,6 +27,7 @@ interface CameraSteps {
 export class PtzHandler {
   private readonly steps = new Map<string, CameraSteps>();
   private readonly queues = new Map<string, Promise<void>>();
+  private stopGeneration = 0;
   private disposed = false;
 
   constructor(private readonly options: PtzHandlerOptions) {}
@@ -40,8 +41,9 @@ export class PtzHandler {
       return { camera_id: cameraId, accepted: false, message: "preset_id must not be empty" };
     }
 
+    const generation = this.stopGeneration;
     const previous = this.queues.get(cameraId);
-    const run = () => this.executeSerialized(cameraId, serial, command);
+    const run = () => this.executeSerialized(cameraId, serial, command, generation);
     const task = previous ? previous.then(run, run) : run();
     const settled = task.then(() => undefined, () => undefined).finally(() => {
       if (this.queues.get(cameraId) === settled) {
@@ -56,9 +58,10 @@ export class PtzHandler {
     cameraId: string,
     serial: string,
     command: PtzCommand,
+    generation: number,
   ): Promise<PtzCommandResponse> {
-    if (this.disposed) {
-      throw new BridgeOperationError({ code: "internal", message: "PTZ handler is disposed" });
+    if (this.disposed || this.stopGeneration !== generation) {
+      throw new BridgeOperationError({ code: "internal", message: "PTZ command canceled" });
     }
     const { adapter } = this.options;
     const steps = this.steps.get(cameraId);
@@ -140,19 +143,24 @@ export class PtzHandler {
   }
 
   async stopAll(): Promise<void> {
+    this.stopGeneration += 1;
     const active = [...this.steps];
+    const queued = [...this.queues.values()];
     this.steps.clear();
 
-    await Promise.allSettled(active.map(async ([cameraId, steps]) => {
-      clearTimeout(steps.active?.timer);
-      const stopping = steps.active && (steps.active.stopping ?? this.stopStep(cameraId, steps.serial));
-      if (steps.starting.size === 0) return stopping;
+    await Promise.allSettled([
+      ...queued,
+      ...active.map(async ([cameraId, steps]) => {
+        clearTimeout(steps.active?.timer);
+        const stopping = steps.active && (steps.active.stopping ?? this.stopStep(cameraId, steps.serial));
+        if (steps.starting.size === 0) return stopping;
 
-      // A replacement can send a move after the first stop, during station setup.
-      await Promise.allSettled(steps.starting);
-      await stopping;
-      await this.stopStep(cameraId, steps.serial);
-    }));
+        // A replacement can send a move after the first stop, during station setup.
+        await Promise.allSettled(steps.starting);
+        await stopping;
+        await this.stopStep(cameraId, steps.serial);
+      }),
+    ]);
   }
 
   dispose(): void {
