@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import os
 import WatchWallClient
@@ -332,6 +333,134 @@ final class WatchWallAppModelTests: XCTestCase {
         XCTAssertEqual(hub.model.streamState(for: cameraA), .offline)
     }
 
+    func testLiveWallSubscribesVisibleWiredCamerasAndFetchesSleepingBatterySnapshot() async throws {
+        let battery = try XCTUnwrap(MockCatalog.cameras.first { $0.powerMode == .batterySolar })
+        let snapshotPath = "/api/v1/cameras/\(battery.id)/snapshot"
+        let image = MockCatalog.makeSyntheticSnapshotJPEG(cameraName: "Test battery tile")
+        let cameras = [wallTestCamera("cam-disabled", enabled: false)] + MockCatalog.cameras
+        let hub = try await WallTestHub(cameras: cameras, handler: { request, _ in
+            request.url?.path == snapshotPath ? .jpeg(image) : nil
+        })
+        defer { hub.close() }
+
+        let wired = cameras.filter { $0.enabled && $0.powerMode == .wired }
+        XCTAssertEqual(hub.model.wallPageIndex, 0)
+        XCTAssertEqual(hub.model.visibleWallCameras.map(\.id), MockCatalog.cameras.map(\.id))
+        for camera in wired {
+            _ = try await hub.requestId(for: .subscribeStream(cameraId: camera.id, profile: .rtsp))
+        }
+        let slot = hub.model.slot(for: battery.id)
+        let snapshot = try await waitFor { slot.cachedSnapshotData }
+        XCTAssertEqual(snapshot, image)
+        XCTAssertEqual(slot.cachedSnapshotCapturedAtMs, battery.lastSnapshotAtMs)
+        XCTAssertFalse(slot.isBatteryAwake)
+        XCTAssertEqual(hub.rest.requests.filter { $0.url?.path == snapshotPath }.map(\.httpMethod), ["GET"])
+        let eventSubscriptions = hub.socket.sent.map(\.message).filter {
+            if case .subscribeEvents = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(eventSubscriptions, [.subscribeEvents(cameraIds: [])])
+        XCTAssertEqual(hub.socket.subscribedCameraIds.sorted(), wired.map(\.id).sorted())
+    }
+
+    func testInterleavedBinaryFramesDecodeIntoThreeIndependentSlots() async throws {
+        let cameras = Array(MockCatalog.cameras.prefix(3))
+        let hub = try await WallTestHub(cameras: cameras)
+        defer { hub.close() }
+
+        // All requests must be on the wire before any acknowledgement.
+        for camera in cameras {
+            _ = try await hub.requestId(for: .subscribeStream(cameraId: camera.id, profile: .rtsp))
+        }
+        let streams: [UInt32] = [41, 42, 43]
+        let widths: [Int32] = [256, 320, 384]
+        let intervals: [UInt64] = [40_000, 50_000, 80_000]
+        var encoders: [SyntheticVideoEncoder] = []
+        for (index, camera) in cameras.enumerated() {
+            try await hub.activate(camera, streamId: streams[index])
+            encoders.append(try SyntheticVideoEncoder(width: widths[index], height: 192, streamId: streams[index]))
+        }
+        for frameIndex in UInt64(0)...2 {
+            for (index, encoder) in encoders.enumerated() where frameIndex < 2 || index == 2 {
+                let bytes = try encoder.encodeFrame(
+                    frameIndex: frameIndex, ptsUs: frameIndex * intervals[index], forceKeyframe: true
+                )
+                try hub.socket.push(bytes.map(MediaFrame.decode))
+            }
+        }
+
+        let slots = cameras.map { hub.model.slot(for: $0.id) }
+        try await waitFor { slots.map { $0.decoderStats.framesDecoded } == [2, 2, 3] ? true : nil }
+        XCTAssertEqual(Set(slots.map { ObjectIdentifier($0.videoController) }).count, 3)
+        for (index, slot) in slots.enumerated() {
+            XCTAssertEqual(slot.activeStream?.streamId, streams[index])
+            XCTAssertEqual(slot.decoderStats.dimensions?.width, widths[index])
+            let fps = try XCTUnwrap(slot.decoderStats.measuredFps)
+            XCTAssertEqual(fps, 1_000_000 / Double(intervals[index]), accuracy: 0.001)
+        }
+    }
+
+    func testFocusNavigationAndWallPaginationReplaceOnlyHiddenWiredStreams() async throws {
+        let cameras = MockCatalog.cameras + [wallTestCamera("cam-page-two")]
+        let hub = try await WallTestHub(cameras: cameras)
+        defer { hub.close() }
+        for (index, camera) in cameras.prefix(3).enumerated() {
+            try await hub.activate(camera, streamId: UInt32(index + 1))
+        }
+        XCTAssertEqual(hub.model.wallPageCount, 2)
+        XCTAssertEqual(hub.model.visibleWallCameras.map(\.id), cameras.prefix(4).map(\.id))
+
+        hub.model.enterSingleFocus(cameras[0].id)
+        XCTAssertEqual(hub.model.wallLayout, .singleFocus(cameras[0].id))
+        hub.model.focusNextCamera()
+        XCTAssertEqual(hub.model.focusedCameraId, cameras[1].id)
+        hub.model.focusPreviousCamera()
+        XCTAssertEqual(hub.model.focusedCameraId, cameras[0].id)
+        hub.model.toggleSingleFocus(cameras[0].id)
+        XCTAssertEqual(hub.model.wallLayout, .grid2x2)
+        hub.model.toggleSingleFocus(cameras[1].id)
+        XCTAssertEqual(hub.model.focusedCameraId, cameras[1].id)
+        hub.model.exitSingleFocus()
+        XCTAssertEqual(hub.model.wallLayout, .grid2x2)
+        XCTAssertEqual(hub.socket.streamMessages.count, 3)
+
+        hub.model.enterSingleFocus(cameras[2].id)
+        hub.model.setWallPage(1)
+        XCTAssertEqual(hub.model.wallPageIndex, 1)
+        XCTAssertEqual(hub.model.wallLayout, .grid2x2)
+        XCTAssertEqual(hub.model.visibleWallCameras.map(\.id), [cameras[4].id])
+        for (index, camera) in cameras.prefix(3).enumerated() {
+            _ = try await hub.requestId(for: .unsubscribeStream(cameraId: camera.id, streamId: UInt32(index + 1)))
+            XCTAssertNil(hub.model.slot(for: camera.id).activeStream)
+        }
+        try await hub.activate(cameras[4], streamId: 5)
+        XCTAssertEqual(hub.socket.subscribedCameraIds.sorted(), cameras.filter { $0.powerMode == .wired }.map(\.id).sorted())
+    }
+
+    func testMockWallStreamsH264AndH265WhileBatteryTileSleeps() async throws {
+        let model = makeWallTestModel()
+        model.startMockWall()
+        defer { model.stopMockWall() }
+        XCTAssertEqual(model.visibleWallCameras.count, 4)
+        let wired = model.cameras.filter { $0.powerMode == .wired }
+        try await waitFor {
+            wired.allSatisfy { model.slot(for: $0.id).decoderStats.measuredFps != nil } ? true : nil
+        }
+        let slots = wired.map { model.slot(for: $0.id) }
+        XCTAssertEqual(Set(slots.compactMap { $0.decoderStats.codec }), [.h264, .h265])
+        XCTAssertTrue(slots.allSatisfy { $0.isMockStreaming && $0.decoderStats.framesDecoded >= 2 })
+        let battery = model.slot(for: "cam-porch-solar")
+        let snapshot = try XCTUnwrap(battery.cachedSnapshotData)
+        XCTAssertEqual(snapshot.prefix(3), Data([0xFF, 0xD8, 0xFF]))
+        XCTAssertNotNil(NSImage(data: snapshot))
+        XCTAssertFalse(battery.isBatteryAwake)
+        XCTAssertFalse(battery.isMockStreaming)
+
+        model.stopMockWall()
+        XCTAssertFalse(model.isMockStreaming)
+        XCTAssertTrue(slots.allSatisfy { $0.decoderStats.framesDecoded == 0 })
+    }
+
     private func assertReplacementDecoded(in model: WatchWallAppModel, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(model.activeStream?.subscription, replacement, file: file, line: line)
         XCTAssertEqual(model.decoderStats.framesDecoded, 1, file: file, line: line)
@@ -339,7 +468,7 @@ final class WatchWallAppModelTests: XCTestCase {
     }
 }
 
-private struct StartupFrames {
+struct StartupFrames {
     let sps: MediaFrame
     let pps: MediaFrame
     let idr: MediaFrame
@@ -385,7 +514,11 @@ private struct LiveHub {
         let settings = HubEndpointSettingsStore(suiteName: "WatchWallAppTests.\(UUID())")
         defer { settings.clear() }
         let socket = self.socket
-        model = WatchWallAppModel(tokenStore: InMemoryTokenStore(), settingsStore: settings) { _ in socket }
+        model = WatchWallAppModel(
+            tokenStore: InMemoryTokenStore(), settingsStore: settings,
+            preferencesStore: WallPreferencesStore(suiteName: "WatchWallAppTests.\(UUID())"),
+            autoStartWallOnConnect: false, exclusiveSingleSelection: true
+        ) { _ in socket }
         model.hubURLInput = HubEndpoint.localhostDefault.displayString
         XCTAssertTrue(model.connect())
         do {
@@ -437,7 +570,7 @@ private func subscribed(_ cameraId: CameraId, streamId: UInt32 = 7) -> WsServerM
 
 @MainActor
 @discardableResult
-private func waitFor<Value>(
+func waitFor<Value>(
     file: StaticString = #filePath, line: UInt = #line, _ value: () -> Value?
 ) async throws -> Value {
     let deadline = ContinuousClock.now + .seconds(5)
@@ -448,7 +581,7 @@ private func waitFor<Value>(
     return try XCTUnwrap(value(), "Timed out waiting for the app or fake hub", file: file, line: line)
 }
 
-private final class FakeHubSocket: WebSocketTransport, WebSocketSessionTask {
+final class FakeHubSocket: WebSocketTransport, WebSocketSessionTask {
     private struct SendSuspension {
         let message: WsClientMessage
         var continuation: CheckedContinuation<Void, Never>?
@@ -457,8 +590,24 @@ private final class FakeHubSocket: WebSocketTransport, WebSocketSessionTask {
     private let inbound = AsyncStream.makeStream(of: URLSessionWebSocketTask.Message.self)
     private let sentEnvelopes = OSAllocatedUnfairLock<[WsClientEnvelope]>(initialState: [])
     private let sendSuspension = OSAllocatedUnfairLock<SendSuspension?>(initialState: nil)
+    private let closed = OSAllocatedUnfairLock(initialState: false)
 
     var sent: [WsClientEnvelope] { sentEnvelopes.withLock { $0 } }
+    var isClosed: Bool { closed.withLock { $0 } }
+    var streamMessages: [WsClientMessage] {
+        sent.map(\.message).filter {
+            switch $0 {
+            case .subscribeStream, .unsubscribeStream: true
+            default: false
+            }
+        }
+    }
+    var subscribedCameraIds: [CameraId] {
+        streamMessages.compactMap {
+            guard case let .subscribeStream(cameraId, _, _) = $0 else { return nil }
+            return cameraId
+        }
+    }
     var isSendSuspended: Bool { sendSuspension.withLock { $0?.continuation != nil } }
 
     func suspendNextSend(of message: WsClientMessage) {
@@ -480,6 +629,7 @@ private final class FakeHubSocket: WebSocketTransport, WebSocketSessionTask {
     func makeTask(for request: URLRequest) -> any WebSocketSessionTask { self }
     func resume() {}
     func cancel(closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        closed.withLock { $0 = true }
         inbound.continuation.finish()
         resumeSuspendedSend()
     }
@@ -514,5 +664,181 @@ private final class FakeHubSocket: WebSocketTransport, WebSocketSessionTask {
         for frame in frames {
             inbound.continuation.yield(.data(try frame.encode()))
         }
+    }
+}
+
+func wallTestCamera(_ id: CameraId, enabled: Bool = true) -> CameraInfo {
+    CameraInfo(
+        id: id, name: id, powerMode: .wired, capabilities: [.rtsp, .p2p, .ptz, .sdPlayback],
+        preferredProfile: .rtsp, stream: StreamTelemetry(state: .idle), enabled: enabled
+    )
+}
+
+@MainActor
+func makeWallTestModel() -> WatchWallAppModel {
+    let suite = "WatchWallAppTests.\(UUID())"
+    return WatchWallAppModel(
+        tokenStore: InMemoryTokenStore(),
+        settingsStore: HubEndpointSettingsStore(suiteName: suite),
+        preferencesStore: WallPreferencesStore(suiteName: suite)
+    )
+}
+
+@MainActor
+struct WallTestHub {
+    let model: WatchWallAppModel
+    let socket: FakeHubSocket
+    let rest: WallRESTStub
+    private let host: String
+    private let settings: HubEndpointSettingsStore
+    private let preferences: WallPreferencesStore
+
+    init(
+        cameras: [CameraInfo],
+        auth: AuthState = .unconfigured,
+        autoStartWallOnConnect: Bool = true,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        configureModel: (WatchWallAppModel) -> Void = { _ in },
+        handler: @escaping WallRESTStub.Handler = { _, _ in nil }
+    ) async throws {
+        let id = UUID().uuidString.lowercased()
+        host = "\(id).example.com"
+        settings = HubEndpointSettingsStore(suiteName: "WatchWallAppTests.\(id)")
+        preferences = WallPreferencesStore(suiteName: "WatchWallAppTests.\(id)")
+        rest = WallRESTStub(handler: handler)
+        let socket = FakeHubSocket()
+        self.socket = socket
+        model = WatchWallAppModel(
+            tokenStore: InMemoryTokenStore(), settingsStore: settings, preferencesStore: preferences,
+            autoStartWallOnConnect: autoStartWallOnConnect, sleep: sleep
+        ) { _ in socket }
+        WallStubURLProtocol.register(rest, host: host)
+        model.restClientFactory = { endpoint, tokens, allowInsecure in
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [WallStubURLProtocol.self]
+            return HubRESTClient(
+                endpoint: endpoint, tokenStore: tokens, configuration: configuration,
+                allowInsecureRemoteTransport: allowInsecure
+            )
+        }
+        model.hubURLInput = "https://\(host)"
+        configureModel(model)
+        do {
+            XCTAssertTrue(model.connect())
+            try socket.push(.hello(hubVersion: "test", protocolVersion: WatchWallProtocol.version, cameras: cameras, auth: auth))
+            _ = try await requestId(for: .subscribeEvents(cameraIds: []))
+        } catch {
+            close()
+            throw error
+        }
+    }
+
+    func requestId(for message: WsClientMessage, after index: Int = 0) async throws -> String {
+        try await waitFor { socket.sent.dropFirst(index).first { $0.message == message }?.requestId }
+    }
+
+    func activate(
+        _ camera: CameraInfo, streamId: UInt32, profile: StreamProfile? = nil,
+        idleTimeoutSecs: UInt32? = nil, after index: Int = 0
+    ) async throws {
+        let profile = profile ?? camera.preferredProfile
+        let message = WsClientMessage.subscribeStream(cameraId: camera.id, profile: profile, idleTimeoutSecs: idleTimeoutSecs)
+        let id = try await requestId(for: message, after: index)
+        try socket.push(.streamSubscribed(cameraId: camera.id, streamId: streamId, profile: profile, state: .live), requestId: id)
+        let slot = model.slot(for: camera.id)
+        try await waitFor { slot.activeStream?.streamId == streamId && slot.activeStream?.profile == profile ? true : nil }
+    }
+
+    func close() {
+        model.disconnect()
+        settings.clear()
+        preferences.clear()
+        WallStubURLProtocol.unregister(host: host)
+    }
+}
+
+final class WallRESTStub: Sendable {
+    struct Response: Sendable {
+        let data: Data
+        let contentType: String
+        var status = 200
+
+        static func json<T: Encodable>(_ value: T) throws -> Self {
+            try Self(data: WatchWallJSON.makeEncoder().encode(value), contentType: "application/json")
+        }
+
+        static func jpeg(_ data: Data) -> Self {
+            Self(data: data, contentType: "image/jpeg")
+        }
+    }
+
+    typealias Handler = @Sendable (URLRequest, Data) throws -> Response?
+    private let captured = OSAllocatedUnfairLock(initialState: [URLRequest]())
+    private let handler: Handler
+    var requests: [URLRequest] { captured.withLock { $0 } }
+
+    init(handler: @escaping Handler) {
+        self.handler = handler
+    }
+
+    func respond(to request: URLRequest, body: Data) throws -> Response {
+        captured.withLock { $0.append(request) }
+        if let response = try handler(request, body) { return response }
+        switch request.url?.path {
+        case "/api/v1/events": return try .json(EventListResponse())
+        case "/api/v1/auth/status": return try .json(AuthStatusResponse(auth: .unconfigured, updatedAtMs: 1))
+        default: return Response(data: Data(), contentType: "text/plain", status: 404)
+        }
+    }
+}
+
+private final class WallStubURLProtocol: URLProtocol {
+    private static let stubs = OSAllocatedUnfairLock(initialState: [String: WallRESTStub]())
+
+    static func register(_ stub: WallRESTStub, host: String) {
+        stubs.withLock { $0[host] = stub }
+    }
+
+    static func unregister(host: String) {
+        stubs.withLock { $0[host] = nil }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let host = url.host, let stub = Self.stubs.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        do {
+            let response = try stub.respond(to: request, body: Self.readBody(of: request))
+            guard let http = HTTPURLResponse(
+                url: url, statusCode: response.status, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": response.contentType]
+            ) else { throw URLError(.badServerResponse) }
+            client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: response.data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+
+    private static func readBody(of request: URLRequest) -> Data {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+        return data
     }
 }

@@ -1,6 +1,5 @@
 import SwiftUI
 import WatchWallProtocol
-import WatchWallVideo
 
 public struct ContentView: View {
     @Bindable var model: WatchWallAppModel
@@ -12,130 +11,256 @@ public struct ContentView: View {
 
     public var body: some View {
         NavigationSplitView {
-            SidebarView(model: model, showingHubSheet: $showingHubSheet)
-                .navigationSplitViewColumnWidth(min: 250, ideal: 290, max: 380)
+            SidebarView(model: model, onOpenSettings: openSettings)
+                .navigationSplitViewColumnWidth(min: 180, ideal: 250, max: 320)
         } detail: {
-            DetailView(model: model, showingHubSheet: $showingHubSheet)
+            VStack(spacing: 0) {
+                if let banner = model.statusBanner {
+                    BannerView(message: banner) { model.statusBanner = nil }
+                        .padding(10)
+                }
+
+                switch model.workspaceSection {
+                case .wall:
+                    CameraWallView(model: model, onOpenSettings: { tab in
+                        model.settingsTab = tab
+                        showingHubSheet = true
+                    })
+                case .timeline:
+                    EventTimelineView(model: model)
+                }
+            }
+            .navigationTitle(model.workspaceSection == .wall ? "Camera Wall" : "Event Timeline")
+            .toolbar { workspaceToolbar }
         }
+        .focusedSceneValue(\.watchWallSettingsAction, { showingHubSheet = true })
         .sheet(isPresented: $showingHubSheet) {
             HubConnectionSheet(model: model)
         }
     }
-}
 
-// MARK: - Sidebar
-
-private struct SidebarView: View {
-    @Bindable var model: WatchWallAppModel
-    @Binding var showingHubSheet: Bool
-
-    var body: some View {
-        VStack(spacing: 12) {
-            VStack(spacing: 10) {
-                Picker("Mode", selection: Binding(get: { model.mode }, set: { model.setMode($0) })) {
-                    ForEach(WatchWallAppModel.Mode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-
-                StatusBadge(text: model.statusLabel, tone: model.statusTone)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if model.mode == .mockPreview {
-                    Picker("Codec", selection: Binding(get: { model.mockCodec }, set: { model.setMockCodec($0) })) {
-                        Text("H.264").tag(MediaCodec.h264)
-                        Text("H.265").tag(MediaCodec.h265)
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if model.mode == .liveHub, model.isLiveConnectionActive {
-                    Button("Disconnect", systemImage: "bolt.slash") { model.disconnect() }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        // The sidebar already switches Wall / Timeline (and ⌘1 / ⌘2 do too), so the toolbar stays minimal.
+        ToolbarItemGroup {
+            if model.workspaceSection == .wall, model.focusedCameraId != nil {
+                Button("2×2 Wall", systemImage: "square.grid.2x2") { model.exitSingleFocus() }
+                    .help("Back to the 2×2 wall (Esc)")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 8)
-
-            cameraList
-        }
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: 0) {
-                Divider()
-                Button("Hub Settings…", systemImage: "gearshape") { showingHubSheet = true }
-                    .buttonStyle(.borderless)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
+            if model.requiresAuthAttention {
+                Button("Auth Required", systemImage: "exclamationmark.triangle.fill") {
+                    openSettings(.eufyAuth)
+                }
+                .tint(.orange)
+                .help("Eufy auth challenge required. Open Eufy account settings.")
             }
-            .background(.bar)
+            Button("Settings…", systemImage: "gearshape") { showingHubSheet = true }
+                .labelStyle(.iconOnly)
+                .help("Connection & Auth Settings")
         }
     }
 
-    @ViewBuilder
-    private var cameraList: some View {
-        if model.cameras.isEmpty {
-            ContentUnavailableView(
-                "No Cameras",
-                systemImage: "video.slash",
-                description: Text(
-                    model.mode == .liveHub
-                        ? "Connect to a hub to see its cameras."
-                        : "The mock catalog is empty."
-                )
-            )
-        } else {
-            List(selection: Binding(get: { model.selectedCameraId }, set: { model.selectCamera($0) })) {
+    private func openSettings(_ tab: WatchWallAppModel.SettingsTab) {
+        model.settingsTab = tab
+        showingHubSheet = true
+    }
+}
+
+private struct SidebarView: View {
+    @Bindable var model: WatchWallAppModel
+    let onOpenSettings: (WatchWallAppModel.SettingsTab) -> Void
+
+    private enum Destination: Hashable {
+        case workspace(WatchWallAppModel.WorkspaceSection)
+        case camera(CameraId)
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            sidebarHeader
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+            List(selection: sidebarSelection) {
+                Section("Views") {
+                    Label("Camera Wall", systemImage: "square.grid.2x2")
+                        .tag(Destination.workspace(.wall))
+                    HStack {
+                        Label("Event Timeline", systemImage: "clock")
+                        Spacer(minLength: 4)
+                        if !model.events.isEmpty {
+                            Text("\(model.events.count)")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .accessibilityLabel("\(model.events.count) events")
+                        }
+                    }
+                    .tag(Destination.workspace(.timeline))
+                }
                 Section("Cameras") {
+                    if model.cameras.isEmpty {
+                        Text("Connect to a hub to see its cameras.")
+                            .foregroundStyle(.secondary)
+                    }
                     ForEach(model.cameras, id: \.id) { camera in
-                        CameraRow(camera: camera, state: model.streamState(for: camera))
-                            .tag(camera.id)
+                        cameraRow(camera)
+                            .tag(Destination.camera(camera.id))
+                            .selectionDisabled(!camera.enabled)
                     }
                 }
             }
             .listStyle(.sidebar)
         }
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Divider()
+                sidebarActions
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
+        }
     }
-}
 
-private struct CameraRow: View {
-    let camera: CameraInfo
-    let state: StreamState
+    private var sidebarSelection: Binding<Destination?> {
+        Binding(
+            get: {
+                if model.workspaceSection == .wall, let cameraId = model.focusedCameraId {
+                    return .camera(cameraId)
+                }
+                return .workspace(model.workspaceSection)
+            },
+            set: { selection in
+                switch selection {
+                case .workspace(let section):
+                    if section == .wall { model.exitSingleFocus() }
+                    model.workspaceSection = section
+                case .camera(let cameraId):
+                    model.workspaceSection = .wall
+                    model.enterSingleFocus(cameraId)
+                case nil:
+                    break
+                }
+            }
+        )
+    }
 
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: camera.powerMode == .wired ? "powerplug" : "bolt.batteryblock")
+    private var sidebarHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Mode", selection: Binding(get: { model.mode }, set: { model.setMode($0) })) {
+                ForEach(WatchWallAppModel.Mode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            StatusBadge(text: model.statusLabel, tone: model.statusTone)
+
+            if model.requiresAuthAttention {
+                Button {
+                    onOpenSettings(.eufyAuth)
+                } label: {
+                    Label("Eufy Auth Challenge Required", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.orange.opacity(0.15), in: .rect(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var sidebarActions: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.mode == .mockPreview {
+                Picker("Preview codec", selection: Binding(get: { model.mockCodec }, set: { model.setMockCodec($0) })) {
+                    Text("H.264").tag(MediaCodec.h264)
+                    Text("H.265").tag(MediaCodec.h265)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                if model.isMockStreaming {
+                    Button("Stop 2×2 Wall", systemImage: "stop.fill") { model.stopMockWall() }
+                } else {
+                    Button("Start 2×2 Wall", systemImage: "play.fill") { model.startMockWall() }
+                }
+                Button("Simulate Porch Motion", systemImage: "figure.walk.motion") {
+                    model.simulateBatteryMotionEvent()
+                }
+            } else if model.isLiveConnectionActive {
+                Button("Disconnect", systemImage: "bolt.slash") { model.disconnect() }
+            }
+            Button("Settings…", systemImage: "gearshape") { onOpenSettings(.hub) }
+        }
+        .buttonStyle(.borderless)
+    }
+
+    private func cameraRow(_ camera: CameraInfo) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: camera.isBatterySolar ? "bolt.batteryblock" : "powerplug")
                 .foregroundStyle(.secondary)
-                .frame(width: 18)
-                .help(camera.powerMode == .wired ? "Wired" : "Battery / solar")
-                .accessibilityLabel(camera.powerMode == .wired ? "Wired camera" : "Battery and solar camera")
+                .accessibilityLabel(camera.isBatterySolar ? "Battery and solar camera" : "Wired camera")
             Text(camera.name)
                 .lineLimit(1)
-            Spacer(minLength: 4)
-            StreamStateBadge(state: state)
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+            if let percent = camera.batterySolar?.batteryPercent {
+                Text("\(percent)%")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(percent < 15 ? Color.red : Color.secondary)
+                    .accessibilityLabel("Battery \(percent) percent")
+            }
+            SidebarStatusLabel(
+                state: model.streamState(for: camera),
+                isSleepingBatteryTile: camera.isBatterySolar && model.slotsByCameraId[camera.id]?.isBatteryAwake != true
+            )
         }
     }
 }
 
-private struct StreamStateBadge: View {
+/// Lightweight sidebar status: a native-looking dot plus a short caption, with no video-overlay pill chrome.
+private struct SidebarStatusLabel: View {
     let state: StreamState
+    let isSleepingBatteryTile: Bool
 
     var body: some View {
-        Text(state.rawValue.capitalized)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .foregroundStyle(color)
-            .background(color.opacity(0.15), in: Capsule())
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .fixedSize()
+        .help("Stream state: \(label)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Stream \(label)")
+    }
+
+    private var label: String {
+        if isSleepingBatteryTile { return "Sleeping" }
+        switch state {
+        case .live: return "Live"
+        case .waking: return "Waking"
+        case .connecting: return "Connecting"
+        case .reconnecting: return "Reconnecting"
+        case .offline: return "Offline"
+        case .idle: return "Idle"
+        }
     }
 
     private var color: Color {
+        if isSleepingBatteryTile { return .indigo }
         switch state {
-        case .live: .green
-        case .waking, .connecting, .reconnecting: .orange
-        case .offline: .red
-        case .idle: .secondary
+        case .live: return .green
+        case .offline: return .red
+        case .idle: return .secondary
+        case .waking, .connecting, .reconnecting: return .orange
         }
     }
 }
@@ -162,47 +287,6 @@ private struct StatusBadge: View {
     }
 }
 
-// MARK: - Detail
-
-private struct DetailView: View {
-    @Bindable var model: WatchWallAppModel
-    @Binding var showingHubSheet: Bool
-
-    var body: some View {
-        VStack(spacing: 12) {
-            if let banner = model.statusBanner {
-                BannerView(message: banner) { model.statusBanner = nil }
-            }
-
-            ZStack {
-                Color.black
-                VideoDisplayLayerView(controller: model.videoController)
-                overlay
-            }
-            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .clipShape(.rect(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.08)))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .padding(16)
-        .navigationTitle(model.selectedCamera?.name ?? "WatchWall")
-    }
-
-    @ViewBuilder
-    private var overlay: some View {
-        if !model.isStreaming {
-            EmptyStateView(model: model, showingHubSheet: $showingHubSheet)
-        } else {
-            if model.decoderStats.framesDecoded == 0 {
-                ProgressView("Waiting for video…")
-                    .controlSize(.large)
-                    .colorScheme(.dark)
-            }
-            HUDView(model: model)
-        }
-    }
-}
-
 private struct BannerView: View {
     let message: String
     let dismiss: () -> Void
@@ -221,86 +305,10 @@ private struct BannerView: View {
     }
 }
 
-private struct EmptyStateView: View {
-    @Bindable var model: WatchWallAppModel
-    @Binding var showingHubSheet: Bool
-
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "video.badge.waveform")
-                .font(.system(size: 44))
-                .foregroundStyle(.white.opacity(0.7))
-            Text("No video playing")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.white)
-            Text("Run the synthetic mock stream, or connect to a WatchWall hub.")
-                .font(.callout)
-                .foregroundStyle(.white.opacity(0.7))
-                .multilineTextAlignment(.center)
-            HStack(spacing: 10) {
-                Button("Start Mock Preview", systemImage: "play.fill") { model.startMockPreview() }
-                    .buttonStyle(.borderedProminent)
-                Button("Configure Hub…", systemImage: "gearshape") { showingHubSheet = true }
-                    .buttonStyle(.bordered)
-            }
-            .controlSize(.large)
-        }
-        .padding(24)
-    }
+public extension FocusedValues {
+    @Entry var watchWallSettingsAction: (() -> Void)?
 }
 
-private struct HUDView: View {
-    let model: WatchWallAppModel
-
-    var body: some View {
-        VStack {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.selectedCamera?.name ?? "Camera")
-                        .font(.headline)
-                    Text(detailLine)
-                        .font(.caption.monospacedDigit())
-                    Text(frameLine)
-                        .font(.caption.monospacedDigit())
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(.black.opacity(0.55), in: .rect(cornerRadius: 8))
-
-                Spacer()
-
-                if model.mode == .mockPreview {
-                    Text("MOCK PREVIEW")
-                        .font(.caption.weight(.heavy))
-                        .foregroundStyle(.black)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.yellow, in: Capsule())
-                }
-            }
-            Spacer()
-        }
-        .padding(12)
-        .allowsHitTesting(false)
-    }
-
-    private var detailLine: String {
-        let codec = model.decoderStats.codec.map(Self.codecName) ?? "—"
-        let resolution = model.decoderStats.dimensions.map { "\($0.width)×\($0.height)" } ?? "—"
-        return "\(codec) · \(resolution)"
-    }
-
-    private var frameLine: String {
-        let stats = model.decoderStats
-        return "Frames \(stats.framesDecoded) · Dropped before keyframe \(stats.droppedBeforeKeyframe)"
-    }
-
-    private static func codecName(_ codec: MediaCodec) -> String {
-        switch codec {
-        case .h264: "H.264"
-        case .h265: "H.265"
-        case .aac: "AAC"
-        }
-    }
+public extension WatchWallAppModel {
+    var isMockPreviewMode: Bool { mode == .mockPreview }
 }

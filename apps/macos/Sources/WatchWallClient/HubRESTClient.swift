@@ -5,9 +5,8 @@ import os
 /// Enforces the plaintext-transport policy on HTTP redirects, for both REST requests and WebSocket upgrades.
 ///
 /// A redirect is refused (and ``didBlockInsecureRedirect`` set) when its target cannot be validated, would reach a
-/// remote plaintext hub without opt-in, or downgrades a TLS request to plaintext. An allowed redirect that changes
-/// origin (scheme, host, or port) has its `Authorization` header removed so a bearer token never follows the request
-/// to a different origin.
+/// remote plaintext hub without opt-in, or downgrades a TLS request to plaintext. An allowed redirect keeps
+/// authorization only at the original origin (scheme, host, and port) within the hub's base path.
 ///
 /// TLS is sticky across the whole redirect chain: once the original request or any earlier hop used `https`/`wss`,
 /// no later hop may return to plaintext, even through loopback (`http` -> `https` -> `http` is a downgrade).
@@ -15,24 +14,33 @@ import os
 /// Create one instance per request/task; its state only ever moves one way (blocked and TLS-seen are never cleared).
 final class HubRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendable {
     private struct State: Sendable {
-        var blocked = false
+        var rejectionError: HubClientError?
         var everUsedTLS: Bool
     }
 
     private let allowInsecureRemoteTransport: Bool
+    private let allowRedirects: Bool
     private let originalEndpoint: HubEndpoint?
+    private let originalBasePath: String
     private let state: OSAllocatedUnfairLock<State>
 
-    init(allowInsecureRemoteTransport: Bool, originalURL: URL?) {
+    init(
+        allowInsecureRemoteTransport: Bool,
+        originalURL: URL?,
+        allowRedirects: Bool = true,
+        originalBasePath: String? = nil
+    ) {
         self.allowInsecureRemoteTransport = allowInsecureRemoteTransport
+        self.allowRedirects = allowRedirects
         let original = originalURL.flatMap(Self.endpoint(for:))
         self.originalEndpoint = original
+        self.originalBasePath = originalBasePath ?? original?.basePath ?? ""
         self.state = OSAllocatedUnfairLock(initialState: State(everUsedTLS: original?.usesTLS ?? false))
         super.init()
     }
 
-    /// `true` once any redirect has been refused by policy.
-    var didBlockInsecureRedirect: Bool { state.withLock { $0.blocked } }
+    var rejectionError: HubClientError? { state.withLock { $0.rejectionError } }
+    var didBlockInsecureRedirect: Bool { rejectionError == .insecureTransportNotAllowed }
 
     func urlSession(
         _ session: URLSession,
@@ -41,6 +49,10 @@ final class HubRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendabl
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
+        guard allowRedirects else {
+            reject(completionHandler, error: .transport("Authentication challenge requests cannot follow HTTP redirects."))
+            return
+        }
         // The hop we are redirected *from* may itself have been TLS (an intermediate hop we already followed).
         if let responseScheme = response.url?.scheme?.lowercased(), responseScheme == "https" || responseScheme == "wss" {
             state.withLock { $0.everUsedTLS = true }
@@ -69,14 +81,24 @@ final class HubRedirectPolicyDelegate: NSObject, URLSessionTaskDelegate, Sendabl
         let sameOrigin = original.scheme == destination.scheme
             && original.host == destination.host
             && original.effectivePort == destination.effectivePort
-        if !sameOrigin {
+        if !sameOrigin || !isWithinBasePath(destination.basePath) {
             redirected.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(redirected)
     }
 
-    private func reject(_ completionHandler: @Sendable (URLRequest?) -> Void) {
-        state.withLock { $0.blocked = true }
+    private func isWithinBasePath(_ path: String) -> Bool {
+        if originalBasePath.isEmpty { return true }
+        guard path == originalBasePath || path.hasPrefix(originalBasePath + "/"),
+              let decodedPath = path.removingPercentEncoding else { return false }
+        return !decodedPath.contains("\\") && !decodedPath.split(separator: "/").contains("..")
+    }
+
+    private func reject(
+        _ completionHandler: @Sendable (URLRequest?) -> Void,
+        error: HubClientError = .insecureTransportNotAllowed
+    ) {
+        state.withLock { $0.rejectionError = error }
         completionHandler(nil)
     }
 
@@ -207,6 +229,52 @@ public struct HubRESTClient: Sendable {
         return try await execute(request)
     }
 
+    /// Fetches image bytes from a hub-provided path, such as an event thumbnail.
+    public func fetchRelativeImage(path: String) async throws -> Data {
+        if endpoint.isInsecureRemote, !allowInsecureRemoteTransport {
+            throw HubClientError.insecureTransportNotAllowed
+        }
+        let forbidden = CharacterSet.whitespacesAndNewlines.union(.controlCharacters).union(.illegalCharacters)
+        let pathAndQuery = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("#"), !path.contains("://"),
+              path.rangeOfCharacter(from: forbidden) == nil,
+              let rawPath = pathAndQuery.first, !rawPath.split(separator: "/").contains(".."),
+              let relativeURL = URL(string: path, encodingInvalidCharacters: false),
+              let relative = URLComponents(url: relativeURL, resolvingAgainstBaseURL: false),
+              relative.percentEncodedPath == rawPath,
+              let decodedPath = relative.percentEncodedPath.removingPercentEncoding,
+              !decodedPath.contains("\\"),
+              !decodedPath.split(separator: "/").contains("..") else {
+            throw HubClientError.invalidRequest("Invalid relative image path.")
+        }
+
+        let baseURL = endpoint.baseURL
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw HubClientError.invalidRequest("Invalid hub URL.")
+        }
+        let imagePath = relative.percentEncodedPath
+        let basePath = endpoint.basePath
+        if basePath.isEmpty || imagePath == basePath || imagePath.hasPrefix(basePath + "/") {
+            components.percentEncodedPath = imagePath
+        } else {
+            components.percentEncodedPath = basePath + imagePath
+        }
+        components.percentEncodedQuery = relative.percentEncodedQuery
+        guard let url = components.url,
+              url.scheme == baseURL.scheme, url.host == baseURL.host, url.port == baseURL.port,
+              url.user == nil, url.password == nil, url.fragment == nil else {
+            throw HubClientError.invalidRequest("Invalid relative image URL.")
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = Method.get.rawValue
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        if let token = try loadBearerToken() {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        return try await execute(request)
+    }
+
     public func refreshSnapshot(cameraId: String) async throws -> SnapshotRefreshResponse {
         try await call(.post, ["cameras", try Self.validated(cameraId: cameraId), "snapshot"])
     }
@@ -263,7 +331,8 @@ public struct HubRESTClient: Sendable {
     }
 
     public func submitAuthChallenge(_ submission: AuthChallengeSubmission) async throws -> AuthChallengeResponse {
-        try await call(.post, ["auth", "challenge"], body: submission)
+        let request = try makeRequest(.post, ["auth", "challenge"], body: try encode(submission))
+        return try decode(try await execute(request, allowRedirects: false))
     }
 
     // MARK: - Plumbing
@@ -371,29 +440,24 @@ public struct HubRESTClient: Sendable {
         return token
     }
 
-    private func execute(_ request: URLRequest) async throws -> Data {
+    private func execute(_ request: URLRequest, allowRedirects: Bool = true) async throws -> Data {
         let data: Data
         let response: URLResponse
-        // One delegate per request: it vets every redirect hop and strips the bearer token across origins.
+        // One delegate per request so the redirect policy and any refusal apply only to this request.
         let redirectDelegate = HubRedirectPolicyDelegate(
             allowInsecureRemoteTransport: allowInsecureRemoteTransport,
-            originalURL: request.url
+            originalURL: request.url,
+            allowRedirects: allowRedirects,
+            originalBasePath: endpoint.basePath
         )
         do {
             (data, response) = try await session.data(for: request, delegate: redirectDelegate)
-        } catch let error as CancellationError {
-            throw error
-        } catch let error as URLError where error.code == .cancelled {
-            if redirectDelegate.didBlockInsecureRedirect { throw HubClientError.insecureTransportNotAllowed }
-            throw CancellationError()
         } catch {
-            if redirectDelegate.didBlockInsecureRedirect { throw HubClientError.insecureTransportNotAllowed }
+            if let rejection = redirectDelegate.rejectionError { throw rejection }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             throw HubClientError.transport(error.localizedDescription)
         }
-        // A refused redirect surfaces as the 3xx response itself; never report that as a normal HTTP result.
-        if redirectDelegate.didBlockInsecureRedirect {
-            throw HubClientError.insecureTransportNotAllowed
-        }
+        if let rejection = redirectDelegate.rejectionError { throw rejection }
         guard let http = response as? HTTPURLResponse else {
             throw HubClientError.invalidResponse
         }
