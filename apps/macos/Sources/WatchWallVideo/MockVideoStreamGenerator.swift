@@ -3,7 +3,9 @@ import CoreMedia
 import CoreText
 import CoreVideo
 import Foundation
+import ImageIO
 import os
+import UniformTypeIdentifiers
 import VideoToolbox
 import WatchWallProtocol
 
@@ -22,9 +24,149 @@ public enum MockCatalog {
             batterySolar: BatterySolarTelemetry(
                 batteryPercent: 82, chargingStatus: .solarCharging, solarPanelConnected: true
             ),
-            lastSnapshotAtMs: 1_767_225_000_000
+            lastSnapshotAtMs: 1_767_225_000_000,
+            idleSleepTimeoutSecs: 30
         ),
     ]
+
+    public static func makeSyntheticSnapshotJPEG(
+        cameraName: String, subtitle: String = "CACHED SNAPSHOT", width: Int = 640, height: Int = 360
+    ) -> Data {
+        guard let context = imageContext(width: width, height: height) else { return Data() }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let w = bounds.width
+        let h = bounds.height
+        context.setFillColor(red: 0.05, green: 0.09, blue: 0.11, alpha: 1)
+        context.fill(bounds)
+        context.setStrokeColor(red: 0.25, green: 0.49, blue: 0.48, alpha: 0.35)
+        for column in 1..<12 {
+            let x = w * CGFloat(column) / 12
+            context.move(to: CGPoint(x: x, y: 0))
+            context.addLine(to: CGPoint(x: x, y: h))
+        }
+        for row in 1..<8 {
+            let y = h * CGFloat(row) / 8
+            context.move(to: CGPoint(x: 0, y: y))
+            context.addLine(to: CGPoint(x: w, y: y))
+        }
+        context.strokePath()
+
+        let scale = min(w / 640, h / 360)
+        let inset = 24 * scale
+        let title = textLine(cameraName, fontSize: 34 * scale, color: CGColor(gray: 0.96, alpha: 1))
+        let mutedGreen = CGColor(red: 0.56, green: 0.82, blue: 0.75, alpha: 1)
+        context.textPosition = CGPoint(x: inset, y: h / 2)
+        CTLineDraw(title, context)
+        context.textPosition = CGPoint(x: inset, y: h / 2 - 28 * scale)
+        CTLineDraw(textLine(subtitle, fontSize: 16 * scale, color: mutedGreen), context)
+        context.textPosition = CGPoint(x: inset, y: inset)
+        CTLineDraw(textLine("SYNTHETIC  2025-12-31 23:50:00 UTC", fontSize: 14 * scale, color: mutedGreen), context)
+        return encodeImage(context, type: .jpeg)
+    }
+
+    public static func makeSyntheticCaptchaPNG(code: String = "W4TCH") -> (base64: String, mimeType: String) {
+        let width = 240
+        let height = 84
+        guard let context = imageContext(width: width, height: height) else { return ("", "image/png") }
+        context.setFillColor(red: 0.93, green: 0.96, blue: 0.94, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setStrokeColor(red: 0.34, green: 0.51, blue: 0.49, alpha: 0.18)
+        for y in stride(from: 4, to: height, by: 6) {
+            context.move(to: CGPoint(x: 0, y: y))
+            context.addLine(to: CGPoint(x: width, y: y + 8))
+        }
+        context.strokePath()
+
+        let fontSize = min(42, 300 / CGFloat(max(code.count, 1)))
+        let ink = CGColor(red: 0.13, green: 0.29, blue: 0.31, alpha: 1)
+        let line = textLine(code, fontSize: fontSize, color: ink, spacing: 3)
+        let textWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        context.translateBy(x: CGFloat(width) / 2, y: CGFloat(height) / 2)
+        context.rotate(by: -.pi / 32)
+        context.textPosition = CGPoint(x: -textWidth / 2, y: -fontSize / 3)
+        CTLineDraw(line, context)
+        return (encodeImage(context, type: .png).base64EncodedString(), "image/png")
+    }
+
+    public static func makeSampleEvents(nowMs: UInt64) -> [EventRecord] {
+        sampleClips.prefix(9).enumerated().map { index, clip in
+            let id = "evt-\(index + 1)"
+            let recording = clip.recording(index: index, nowMs: nowMs)
+            return EventRecord(
+                id: id, cameraId: clip.cameraId, kind: clip.kind, occurredAtMs: recording.startTimeMs,
+                durationMs: recording.durationMs, thumbnailUrl: recording.thumbnailUrl,
+                recordingId: recording.recordingId
+            )
+        }
+    }
+
+    public static func makeSampleRecordings(for cameraId: CameraId, nowMs: UInt64) -> [SdRecording] {
+        sampleClips.enumerated()
+            .filter { $0.element.cameraId == cameraId }
+            .map { $0.element.recording(index: $0.offset, nowMs: nowMs) }
+    }
+
+    private struct SampleClip {
+        let cameraId: CameraId
+        let kind: EventKind
+        let minutesAgo: UInt64
+        let durationSecs: UInt64
+
+        func recording(index: Int, nowMs: UInt64) -> SdRecording {
+            let ageMs = minutesAgo * 60_000
+            let startMs = nowMs - min(nowMs, ageMs)
+            let durationMs = durationSecs * 1_000
+            let number = index + 1
+            return SdRecording(
+                recordingId: "rec-\(number)", cameraId: cameraId,
+                startTimeMs: startMs, endTimeMs: startMs + durationMs, durationMs: durationMs,
+                triggerKind: kind, thumbnailUrl: "/mock/thumbnails/evt-\(number)",
+                sizeBytes: durationSecs * 250_000
+            )
+        }
+    }
+
+    private static let sampleClips: [SampleClip] = [
+        .init(cameraId: "cam-porch-solar", kind: .ring, minutesAgo: 2, durationSecs: 25),
+        .init(cameraId: "cam-driveway", kind: .vehicle, minutesAgo: 6, durationSecs: 30),
+        .init(cameraId: "cam-living-room", kind: .pet, minutesAgo: 14, durationSecs: 20),
+        .init(cameraId: "cam-garage", kind: .motion, minutesAgo: 27, durationSecs: 35),
+        .init(cameraId: "cam-living-room", kind: .sound, minutesAgo: 45, durationSecs: 15),
+        .init(cameraId: "cam-porch-solar", kind: .person, minutesAgo: 72, durationSecs: 40),
+        .init(cameraId: "cam-garage", kind: .person, minutesAgo: 95, durationSecs: 30),
+        .init(cameraId: "cam-driveway", kind: .motion, minutesAgo: 130, durationSecs: 25),
+        .init(cameraId: "cam-porch-solar", kind: .batteryLow, minutesAgo: 210, durationSecs: 15),
+        .init(cameraId: "cam-driveway", kind: .vehicle, minutesAgo: 325, durationSecs: 45),
+        .init(cameraId: "cam-garage", kind: .sound, minutesAgo: 410, durationSecs: 20),
+        .init(cameraId: "cam-living-room", kind: .motion, minutesAgo: 520, durationSecs: 30),
+    ]
+
+    private static func imageContext(width: Int, height: Int) -> CGContext? {
+        guard width > 0, height > 0 else { return nil }
+        return CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        )
+    }
+
+    private static func encodeImage(_ context: CGContext, type: UTType) -> Data {
+        let data = NSMutableData()
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
+        else { return Data() }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else { return Data() }
+        return data as Data
+    }
+
+    private static func textLine(_ text: String, fontSize: CGFloat, color: CGColor, spacing: CGFloat = 0) -> CTLine {
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil),
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): color,
+            NSAttributedString.Key(kCTKernAttributeName as String): spacing,
+        ]
+        return CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+    }
 
     private static func wiredCamera(id: CameraId, name: String, streamId: UInt32, codec: MediaCodec) -> CameraInfo {
         CameraInfo(
@@ -330,6 +472,7 @@ public actor MockVideoStreamPlayer {
     private let fps: Int
     private let codec: MediaCodec
     private let maxBufferedPackets: Int
+    private let maxFrames: UInt64?
     private var task: Task<Void, Never>?
     private var playback: Playback?
 
@@ -351,7 +494,8 @@ public actor MockVideoStreamPlayer {
         height: Int32 = 360,
         fps: Int = 15,
         codec: MediaCodec = .h264,
-        maxBufferedPackets: Int = 30
+        maxBufferedPackets: Int = 30,
+        maxFrames: UInt64? = nil
     ) {
         self.cameraId = cameraId
         self.streamId = streamId
@@ -360,6 +504,7 @@ public actor MockVideoStreamPlayer {
         self.fps = fps
         self.codec = codec
         self.maxBufferedPackets = maxBufferedPackets
+        self.maxFrames = maxFrames
     }
 
     deinit { task?.cancel() }
@@ -371,7 +516,12 @@ public actor MockVideoStreamPlayer {
         stop()
         lastError = nil
 
-        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(max(maxBufferedPackets, 1)))
+        let capacity = max(maxBufferedPackets, 1)
+        // A finite stream retains its EOS packet even when the consumer falls behind.
+        let bufferingPolicy: AsyncStream<Data>.Continuation.BufferingPolicy = maxFrames == nil
+            ? .bufferingOldest(capacity)
+            : .bufferingNewest(capacity)
+        let (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: bufferingPolicy)
         let id = UUID()
         continuation.onTermination = { [weak self] _ in
             Task { await self?.finish(id: id) }
@@ -398,6 +548,10 @@ public actor MockVideoStreamPlayer {
 
     private func emitFrame(id: UUID) -> Bool {
         guard var playback, playback.id == id else { return false }
+        if let maxFrames, playback.nextFrameIndex >= maxFrames {
+            finish(id: id)
+            return false
+        }
         let ptsUs = playback.nextFrameIndex * 1_000_000 / UInt64(fps)
         do {
             let packets = try playback.encoder.encodeFrame(

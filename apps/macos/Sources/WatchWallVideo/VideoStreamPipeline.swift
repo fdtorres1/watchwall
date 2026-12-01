@@ -11,6 +11,7 @@ public struct VideoDecoderStats: Sendable, Equatable {
     public fileprivate(set) var rendererRecoveries: UInt64 = 0
     public fileprivate(set) var parameterSetUpdates: UInt64 = 0
     public fileprivate(set) var lastPtsUs: UInt64?
+    public fileprivate(set) var measuredFps: Double?
     public fileprivate(set) var isEnded = false
 
     public init() {}
@@ -19,6 +20,11 @@ public struct VideoDecoderStats: Sendable, Equatable {
 public enum KeyframeRecoveryReason: Sendable, Equatable {
     case backpressure
     case rendererFailure
+}
+
+public enum VideoPlaybackTimingMode: Sendable, Equatable {
+    case liveImmediate
+    case timedPresentation
 }
 
 public enum PipelineOutput {
@@ -32,6 +38,7 @@ public enum PipelineOutput {
 
 /// Keep each pipeline and its sample buffers on the caller's isolation domain.
 public final class VideoStreamPipeline {
+    public let timingMode: VideoPlaybackTimingMode
     public private(set) var stats = VideoDecoderStats()
 
     private var h264Sets: H264ParameterSets?
@@ -41,8 +48,12 @@ public final class VideoStreamPipeline {
     private var formatDescription: CMVideoFormatDescription?
     private var awaitingKeyframe = true
     private var pendingFlush = false
+    private var frameTimestamps: [UInt64] = []
+    private static let fpsWindowSize = 30
 
-    public init() {}
+    public init(timingMode: VideoPlaybackTimingMode = .liveImmediate) {
+        self.timingMode = timingMode
+    }
 
     public func process(frame: MediaFrame) throws -> PipelineOutput {
         let codec = frame.header.codec
@@ -63,6 +74,7 @@ public final class VideoStreamPipeline {
         stats.isEnded = false
 
         if flags.isDiscontinuity {
+            resetFpsWindow()
             awaitingKeyframe = true
             pendingFlush = true
             if frame.payload.isEmpty { return .flush }
@@ -101,7 +113,7 @@ public final class VideoStreamPipeline {
             formatDescription: formatDescription,
             ptsUs: frame.header.ptsUs,
             isKeyframe: isKeyframe,
-            displayImmediately: true
+            displayImmediately: timingMode == .liveImmediate
         )
         let output = PipelineOutput.enqueue(sampleBuffer: sample, flushFirst: pendingFlush, dimensions: dimensions)
         awaitingKeyframe = false
@@ -109,6 +121,7 @@ public final class VideoStreamPipeline {
         stats.framesDecoded += 1
         if isKeyframe { stats.keyframesDecoded += 1 }
         stats.lastPtsUs = frame.header.ptsUs
+        recordFrameTimestamp(frame.header.ptsUs)
         return output
     }
 
@@ -137,6 +150,25 @@ public final class VideoStreamPipeline {
         formatDescription = nil
         stats.dimensions = nil
         awaitingKeyframe = true
+        resetFpsWindow()
+    }
+
+    private func resetFpsWindow() {
+        frameTimestamps.removeAll(keepingCapacity: true)
+        stats.measuredFps = nil
+    }
+
+    private func recordFrameTimestamp(_ ptsUs: UInt64) {
+        if let last = frameTimestamps.last, ptsUs <= last {
+            resetFpsWindow()
+        }
+        if frameTimestamps.count == Self.fpsWindowSize {
+            frameTimestamps.removeFirst()
+        }
+        frameTimestamps.append(ptsUs)
+        guard let first = frameTimestamps.first, ptsUs > first else { return }
+        let fps = Double(frameTimestamps.count - 1) * 1_000_000.0 / Double(ptsUs - first)
+        if fps.isFinite, fps > 0 { stats.measuredFps = fps }
     }
 
     private func updateFormat(from units: [Data], codec: MediaCodec) throws -> Bool {

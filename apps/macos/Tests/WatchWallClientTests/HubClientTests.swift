@@ -72,8 +72,9 @@ private final class StubURLProtocol: URLProtocol {
         var status: Int = 200
         var headers: [String: String] = ["Content-Type": "application/json"]
         var body = Data()
-        /// When set, the stub answers with a 302 and asks the session to follow it (headers are carried over).
+        /// When set, the stub asks the session to follow a redirect with the original request headers.
         var redirectTo: URL?
+        var redirectStatus: Int = 302
     }
 
     typealias Handler = @Sendable (URLRequest) -> Response
@@ -115,7 +116,7 @@ private final class StubURLProtocol: URLProtocol {
             var next = request
             next.url = target
             let redirect = HTTPURLResponse(
-                url: request.url!, statusCode: 302, httpVersion: "HTTP/1.1",
+                url: request.url!, statusCode: response.redirectStatus, httpVersion: "HTTP/1.1",
                 headerFields: ["Location": target.absoluteString]
             )!
             client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: redirect)
@@ -241,6 +242,8 @@ final class HubRESTClientTests: XCTestCase {
         }
         await assertRefused { _ = try await client.health() }
         await assertRefused { _ = try await client.fetchSnapshot(cameraId: "cam-living-room") }
+        await assertRefused { _ = try await client.fetchRelativeImage(path: "/api/v1/thumbnail.jpg") }
+        await assertRefused { _ = try await client.fetchRelativeImage(path: "//evil.example/img") }
         await assertRefused {
             _ = try await client.startStream(StreamStartRequest(cameraId: "cam-living-room", profile: .rtsp))
         }
@@ -433,6 +436,106 @@ final class HubRESTClientTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "image/jpeg")
     }
 
+    func testFetchRelativeImagePreservesPathAndQueryUnderHubBasePath() async throws {
+        let endpoint = try HubEndpoint.parse("https://hub.watchwall.example:8443/proxy")
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let client = try makeClient(token: exampleToken, endpoint: endpoint) { _ in
+            StubURLProtocol.Response(headers: ["Content-Type": "image/jpeg"], body: jpeg)
+        }
+        let paths = [
+            ("/api/v1/thumb%20one.jpg?size=small&cursor=a%2Fb+%3F?tail",
+             "/proxy/api/v1/thumb%20one.jpg?size=small&cursor=a%2Fb+%3F?tail"),
+            ("/proxy/api/v1/thumbnail.jpg", "/proxy/api/v1/thumbnail.jpg"),
+            ("/proxy?size=small", "/proxy?size=small"),
+            ("/proxy-other/thumbnail.jpg", "/proxy/proxy-other/thumbnail.jpg"),
+        ]
+        for (path, expected) in paths {
+            let data = try await client.fetchRelativeImage(path: path)
+            XCTAssertEqual(data, jpeg)
+            let request = try XCTUnwrap(StubURLProtocol.requests.last)
+            XCTAssertEqual(request.url?.absoluteString, "https://hub.watchwall.example:8443" + expected)
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "image/*")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(exampleToken)")
+        }
+    }
+
+    func testFetchRelativeImageRejectsInvalidPathsBeforeReadingToken() async throws {
+        let store = CountingTokenStore(tokens: [endpoint.keychainAccount: exampleToken])
+        StubURLProtocol.reset { _ in StubURLProtocol.Response(status: 500) }
+        let client = HubRESTClient(endpoint: endpoint, tokenStore: store, configuration: StubURLProtocol.configuration())
+        let paths = [
+            "", "thumbnail.jpg", "//evil.example/img", "https://evil.example/img", "/img?url=https://evil.example",
+            "/api/../secret", "/api/%2e%2e/secret", "/api/.%2E/secret", "/api/x%2F..%2Fsecret",
+            "#fragment", "/img#fragment", "/white space", "/img?bad=\t", "/line\nbreak", "/img\u{0000}",
+            "/img\u{FFFF}", "/img%zz", "/img?bad=%zz", "/api\\..\\secret",
+        ]
+        for (index, path) in paths.enumerated() {
+            do {
+                _ = try await client.fetchRelativeImage(path: path)
+                XCTFail("expected invalidRequest for input \(index)")
+            } catch let error as HubClientError {
+                guard case .invalidRequest = error else {
+                    XCTFail("unexpected hub error for input \(index)")
+                    continue
+                }
+            }
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty)
+        XCTAssertEqual(store.loadCount, 0)
+    }
+
+    func testFetchRelativeImageCrossOriginRedirectStripsAuthorization() async throws {
+        let endpoint = try HubEndpoint.parse("https://hub.watchwall.example/proxy")
+        let destination = try XCTUnwrap(URL(string: "https://other.watchwall.example/thumbnail.jpg"))
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let client = try makeClient(token: exampleToken, endpoint: endpoint) { request in
+            request.url == destination
+                ? StubURLProtocol.Response(headers: ["Content-Type": "image/jpeg"], body: jpeg)
+                : StubURLProtocol.Response(redirectTo: destination)
+        }
+
+        let data = try await client.fetchRelativeImage(path: "/thumbnail.jpg")
+
+        XCTAssertEqual(data, jpeg)
+        let requests = StubURLProtocol.requests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(exampleToken)")
+        XCTAssertEqual(requests.last?.url, destination)
+        XCTAssertNil(requests.last?.value(forHTTPHeaderField: "Authorization"))
+    }
+
+    func testFetchRelativeImageRedirectKeepsAuthorizationOnlyWithinHubBasePath() async throws {
+        let endpoint = try HubEndpoint.parse("https://hub.watchwall.example/proxy")
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        for (target, keepsAuthorization) in [
+            ("/proxy", true),
+            ("/proxy/archive/thumbnail.jpg", true),
+            ("/proxy-other/thumbnail.jpg", false),
+            ("/proxy/%2e%2e/thumbnail.jpg", false),
+            ("/thumbnail.jpg", false),
+        ] {
+            let destination = try XCTUnwrap(URL(string: target, relativeTo: endpoint.baseURL)?.absoluteURL)
+            let client = try makeClient(token: exampleToken, endpoint: endpoint) { request in
+                request.url == destination
+                    ? StubURLProtocol.Response(headers: ["Content-Type": "image/jpeg"], body: jpeg)
+                    : StubURLProtocol.Response(redirectTo: destination)
+            }
+
+            let data = try await client.fetchRelativeImage(path: "/original.jpg")
+            XCTAssertEqual(data, jpeg)
+            let requests = StubURLProtocol.requests
+            XCTAssertEqual(requests.count, 2)
+            XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer \(exampleToken)")
+            XCTAssertEqual(requests.last?.url, destination)
+            XCTAssertEqual(
+                requests.last?.value(forHTTPHeaderField: "Authorization"),
+                keepsAuthorization ? "Bearer \(exampleToken)" : nil,
+                target
+            )
+        }
+    }
+
     func testDotSegmentCameraIdsAreRejectedLocally() async throws {
         let client = try makeClient { _ in StubURLProtocol.Response(status: 500) }
         for bad in ["", ".", ".."] {
@@ -537,6 +640,30 @@ final class HubRESTClientTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.last?.url?.path, "/api/v1/auth/challenge")
         XCTAssertEqual(StubURLProtocol.requests.last?.httpMethod, "POST")
     }
+
+    func testSubmitAuthChallengeRefusesBodyPreservingRedirects() async throws {
+        let endpoint = try HubEndpoint.parse("https://hub.watchwall.example/proxy")
+        let destination = try XCTUnwrap(URL(string: "https://hub.watchwall.example/proxy/other"))
+        for status in [307, 308] {
+            let client = try makeClient(token: exampleToken, endpoint: endpoint) { request in
+                if request.url == destination {
+                    return jsonResponse(#"{"accepted":true,"auth":{"state":"connecting"}}"#)
+                }
+                return StubURLProtocol.Response(redirectTo: destination, redirectStatus: status)
+            }
+            do {
+                _ = try await client.submitAuthChallenge(.twoFactor(challengeId: "challenge-2", code: "000000"))
+                XCTFail("Expected HTTP \(status) to be refused")
+            } catch let error as HubClientError {
+                XCTAssertEqual(error, .transport("Authentication challenge requests cannot follow HTTP redirects."))
+            }
+            let requests = StubURLProtocol.requests
+            XCTAssertEqual(requests.map { $0.url?.path }, ["/proxy/api/v1/auth/challenge"])
+            XCTAssertFalse(requests.contains { $0.url == destination })
+            XCTAssertEqual(requests.first?.httpMethod, "POST")
+            XCTAssertFalse(try XCTUnwrap(StubURLProtocol.bodies.first).isEmpty)
+        }
+    }
 }
 
 // MARK: - Redirect policy delegate
@@ -635,7 +762,7 @@ final class HubRedirectPolicyDelegateTests: XCTestCase {
     }
 
     func testSameOriginRedirectKeepsAuthorization() throws {
-        let delegate = try original("https://hub.watchwall.example/api/v1/a")
+        let delegate = try original("https://hub.watchwall.example/api/v1")
         let outcome = try redirect(delegate, to: "https://hub.watchwall.example/api/v1/b")
         XCTAssertEqual(outcome.request?.url?.path, "/api/v1/b")
         XCTAssertEqual(outcome.request?.value(forHTTPHeaderField: "Authorization"), "Bearer \(exampleToken)")
@@ -839,6 +966,16 @@ private enum Wire {
 
     static func streamUnsubscribed(cameraId: String = "cam-living-room", streamId: UInt32, requestId: String? = nil) -> String {
         envelope(#"{"type":"stream_unsubscribed","camera_id":"\#(cameraId)","stream_id":\#(streamId)}"#, requestId: requestId)
+    }
+
+    static func playbackStarted(streamId: UInt32, sessionId: String = "session-1") -> String {
+        envelope(
+            #"{"type":"sd_playback_started","session":{"session_id":"\#(sessionId)","camera_id":"cam-porch-solar","recording_id":"rec-1","stream_id":\#(streamId),"started_at_ms":1767225600000}}"#
+        )
+    }
+
+    static func playbackStopped(streamId: UInt32, sessionId: String = "session-1") -> String {
+        envelope(#"{"type":"sd_playback_stopped","camera_id":"cam-porch-solar","session_id":"\#(sessionId)","stream_id":\#(streamId)}"#)
     }
 
     static func frame(
@@ -1451,6 +1588,55 @@ final class HubConnectionManagerTests: XCTestCase {
         await manager.disconnect()
     }
 
+    func testPtzPlaybackAndAuthConvenienceSendersEncodeWireMessages() async throws {
+        let transport = FakeWebSocketTransport()
+        let manager = try makeManager(transport: transport)
+        await manager.connect()
+        let task = try await handshake(manager, transport: transport)
+        let cameraId = "cam-porch-solar"
+
+        let ptzId = try await manager.sendPtz(
+            cameraId: cameraId, command: .step(direction: .left, durationMs: 250, speed: 2),
+            requestId: "ptz-1"
+        )
+        let startId = try await manager.startSdPlayback(
+            SdPlaybackStartRequest(cameraId: cameraId, recordingId: "rec-1", startOffsetMs: 500)
+        )
+        let stopId = try await manager.stopSdPlayback(
+            SdPlaybackStopRequest(cameraId: cameraId, sessionId: "session-1"), requestId: "stop-1"
+        )
+        let authId = try await manager.submitAuthChallenge(.twoFactor(challengeId: "challenge-1", code: "000000"))
+
+        XCTAssertEqual(ptzId, "ptz-1")
+        XCTAssertEqual(stopId, "stop-1")
+        XCTAssertTrue(startId.hasPrefix("req-"))
+        XCTAssertTrue(authId.hasPrefix("req-"))
+        XCTAssertNotEqual(startId, authId)
+        let expected = [
+            Wire.envelope(
+                #"{"type":"ptz_command","camera_id":"cam-porch-solar","command":{"action":"step","direction":"left","duration_ms":250,"speed":2}}"#,
+                requestId: ptzId
+            ),
+            Wire.envelope(
+                #"{"type":"start_sd_playback","request":{"camera_id":"cam-porch-solar","recording_id":"rec-1","start_offset_ms":500}}"#,
+                requestId: startId
+            ),
+            Wire.envelope(
+                #"{"type":"stop_sd_playback","request":{"camera_id":"cam-porch-solar","session_id":"session-1"}}"#,
+                requestId: stopId
+            ),
+            Wire.envelope(
+                #"{"type":"submit_auth_challenge","submission":{"kind":"two_factor","challenge_id":"challenge-1","code":"000000"}}"#,
+                requestId: authId
+            ),
+        ]
+        func jsonObject(_ text: String) throws -> NSDictionary {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? NSDictionary)
+        }
+        XCTAssertEqual(try task.sentTexts.map(jsonObject), try expected.map(jsonObject))
+        await manager.disconnect()
+    }
+
     func testFramesForUnsubscribedStreamIdsAreDropped() async throws {
         let transport = FakeWebSocketTransport()
         let manager = try makeManager(transport: transport)
@@ -1535,13 +1721,9 @@ final class HubConnectionManagerTests: XCTestCase {
         await manager.connect()
         let task = try await handshake(manager, transport: transport)
 
-        task.push(json: Wire.envelope(
-            #"{"type":"sd_playback_started","session":{"session_id":"session-1","camera_id":"cam-porch-solar","recording_id":"rec-1","stream_id":21,"started_at_ms":1767225600000}}"#
-        ))
+        task.push(json: Wire.playbackStarted(streamId: 21))
         task.push(frame: try Wire.frame(streamId: 21, flags: [.discontinuity, .paramSet]))
-        task.push(json: Wire.envelope(
-            #"{"type":"sd_playback_stopped","camera_id":"cam-porch-solar","session_id":"session-1","stream_id":21}"#
-        ))
+        task.push(json: Wire.playbackStopped(streamId: 21))
         task.push(frame: try Wire.frame(streamId: 21))
         task.push(json: Wire.streamSubscribed(streamId: 3))
         task.push(frame: try Wire.frame(streamId: 3))
@@ -1552,6 +1734,119 @@ final class HubConnectionManagerTests: XCTestCase {
         let metrics = await manager.metrics()
         XCTAssertEqual(metrics.droppedUnsubscribedFrames, 1)
         await manager.disconnect()
+    }
+
+    func testSdPlaybackStoppedWithZeroStreamIdEndsTrackedSubscription() async throws {
+        let transport = FakeWebSocketTransport()
+        let manager = try makeManager(transport: transport)
+        let recorder = EventRecorder(stream: await manager.makeEventStream())
+        await manager.connect()
+        let task = try await handshake(manager, transport: transport)
+
+        task.push(json: Wire.playbackStarted(streamId: 21))
+        task.push(frame: try Wire.frame(streamId: 21))
+        let delivered = await waitUntil { recorder.frames.count == 1 }
+        XCTAssertTrue(delivered)
+        let subscribed = await manager.activeStreamIds()
+        XCTAssertEqual(subscribed, [21])
+
+        let stop = Wire.playbackStopped(streamId: 0)
+        task.push(json: stop)
+        task.push(frame: try Wire.frame(streamId: 21))
+
+        let dropped = await waitForMetric(manager) { $0.droppedUnsubscribedFrames == 1 }
+        XCTAssertTrue(dropped)
+        let active = await manager.activeStreamIds()
+        XCTAssertTrue(active.isEmpty)
+        XCTAssertEqual(recorder.frames.map(\.header.streamId), [21])
+        let stopEnvelope = try WatchWallJSON.makeDecoder().decode(WsServerEnvelope.self, from: Data(stop.utf8))
+        let ended = await waitUntil {
+            recorder.all.contains {
+                guard case let .serverEnvelope(envelope, subscription) = $0 else { return false }
+                return envelope == stopEnvelope && subscription == StreamSubscriptionInstance(streamId: 21, sequence: 1)
+            }
+        }
+        XCTAssertTrue(ended)
+        await manager.disconnect()
+    }
+
+    func testDelayedPlaybackStopWithZeroStreamIdLeavesReplacementSubscriptionActive() async throws {
+        for endPlaybackFirst in [false, true] {
+            let transport = FakeWebSocketTransport()
+            let manager = try makeManager(transport: transport)
+            let recorder = EventRecorder(stream: await manager.makeEventStream())
+            await manager.connect()
+            let task = try await handshake(manager, transport: transport)
+
+            task.push(json: Wire.playbackStarted(streamId: 21))
+            if endPlaybackFirst {
+                task.push(frame: try Wire.frame(streamId: 21, payload: [], flags: .endOfStream))
+            }
+            task.push(json: Wire.streamSubscribed(cameraId: "cam-porch-solar", streamId: 21))
+            task.push(json: Wire.playbackStopped(streamId: 0))
+            task.push(frame: try Wire.frame(streamId: 21, payload: [0x65]))
+
+            let replacementDelivered = await waitUntil {
+                recorder.frames.contains { $0.header.streamId == 21 && $0.payload == Data([0x65]) }
+            }
+            XCTAssertTrue(replacementDelivered, "endPlaybackFirst: \(endPlaybackFirst)")
+            let active = await manager.activeStreamIds()
+            XCTAssertEqual(active, [21])
+            await manager.disconnect()
+        }
+    }
+
+    func testDelayedPlaybackStopWithNonzeroStreamIdLeavesSameCameraReplacementActive() async throws {
+        for replacementIsPlayback in [false, true] {
+            for endPlaybackFirst in [false, true] {
+                let transport = FakeWebSocketTransport()
+                let manager = try makeManager(transport: transport)
+                let recorder = EventRecorder(stream: await manager.makeEventStream())
+                let mediaStream = await manager.makeScopedMediaFrameStream()
+                await manager.connect()
+                let task = try await handshake(manager, transport: transport)
+
+                task.push(json: Wire.playbackStarted(streamId: 21))
+                let end = MediaFrame.endOfStream(streamId: 21, codec: .h264, ptsUs: 1)
+                if endPlaybackFirst { task.push(frame: try end.encode()) }
+                if replacementIsPlayback {
+                    task.push(json: Wire.playbackStarted(streamId: 21, sessionId: "session-2"))
+                } else {
+                    task.push(json: Wire.streamSubscribed(cameraId: "cam-porch-solar", streamId: 21))
+                }
+                let stop = Wire.playbackStopped(streamId: 21)
+                task.push(json: stop)
+                let replacement = try MediaFrame.decode(Wire.frame(streamId: 21, payload: [0x65]))
+                task.push(frame: try replacement.encode())
+
+                let stopEnvelope = try WatchWallJSON.makeDecoder().decode(WsServerEnvelope.self, from: Data(stop.utf8))
+                let sawUnmatchedStop = await waitUntil {
+                    recorder.all.contains {
+                        guard case let .serverEnvelope(envelope, subscription) = $0 else { return false }
+                        return envelope == stopEnvelope && subscription == nil
+                    }
+                }
+                XCTAssertTrue(sawUnmatchedStop)
+                let active = await manager.activeStreamIds()
+                XCTAssertEqual(active, [21])
+                var expected = [ScopedMediaFrame(
+                    subscription: StreamSubscriptionInstance(streamId: 21, sequence: 2), frame: replacement
+                )]
+                if endPlaybackFirst {
+                    expected.insert(ScopedMediaFrame(
+                        subscription: StreamSubscriptionInstance(streamId: 21, sequence: 1), frame: end
+                    ), at: 0)
+                }
+                let received = await collectMediaFrames(mediaStream, limit: expected.count)
+                XCTAssertEqual(received, expected)
+                if replacementIsPlayback {
+                    task.push(json: Wire.playbackStopped(streamId: 21, sessionId: "session-2"))
+                    let stopped = await waitUntil { await manager.activeStreamIds().isEmpty }
+                    XCTAssertTrue(stopped)
+                }
+                await manager.disconnect()
+            }
+        }
     }
 
     func testUnsubscribeStreamDropsLateFramesImmediately() async throws {
@@ -2116,6 +2411,60 @@ final class HubConnectionManagerTests: XCTestCase {
         let frames = await collectMediaFrames(mediaStream, limit: 1)
         XCTAssertEqual(frames?.map(\.payload), [Data([0xA2])])
         XCTAssertEqual(frames?.map(\.header.streamId), [8])
+        await manager.disconnect()
+    }
+
+    func testPlaybackEndOfStreamFollowsAllAcceptedFramesEvenWhenMediaQueueIsFull() async throws {
+        let transport = FakeWebSocketTransport()
+        let manager = try makeManager(transport: transport)
+        let events = EventRecorder(stream: await manager.makeEventStream())
+        let mediaStream = await manager.makeScopedMediaFrameStream(maxBufferedFrames: 2)
+        await manager.connect()
+        let task = try await handshake(manager, transport: transport)
+
+        let subscription = StreamSubscriptionInstance(streamId: 7, sequence: 1)
+        let keyframe = try MediaFrame.decode(Wire.frame(streamId: 7, payload: [0xA0]))
+        let delta = try MediaFrame.decode(Wire.frame(streamId: 7, payload: [0xA1], flags: []))
+        let end = MediaFrame.endOfStream(streamId: 7, codec: .h264, ptsUs: 2_000)
+        task.push(json: Wire.playbackStarted(streamId: 7))
+        for frame in [keyframe, delta, end] { task.push(frame: try frame.encode()) }
+
+        let ended = await waitUntil { events.endedStreamIds == [7] && events.frames.last == end }
+        XCTAssertTrue(ended)
+        let active = await manager.activeStreamIds()
+        XCTAssertTrue(active.isEmpty)
+        let frames = await collectMediaFrames(mediaStream, limit: 3)
+        XCTAssertEqual(frames, [keyframe, delta, end].map { ScopedMediaFrame(subscription: subscription, frame: $0) })
+        let metrics = await manager.metrics()
+        XCTAssertEqual(metrics.droppedBackpressureFrames, 0)
+        await manager.disconnect()
+    }
+
+    func testMediaQueueEnforcesAggregateByteBudgetAcrossStreams() async throws {
+        let transport = FakeWebSocketTransport()
+        let manager = try makeManager(transport: transport)
+        let mediaStream = await manager.makeScopedMediaFrameStream(maxBufferedFrames: 8)
+        await manager.connect()
+        let task = try await handshake(manager, transport: transport)
+
+        let payload = Data(repeating: 0x65, count: 11 * 1024 * 1024)
+        task.push(json: Wire.streamSubscribed(streamId: 7))
+        task.push(json: Wire.playbackStarted(streamId: 8))
+        for streamId: UInt32 in [7, 8, 8] {
+            let frame = try MediaFrame(streamId: streamId, codec: .h264, flags: .keyframe, ptsUs: 0, payload: payload)
+            task.push(frame: try frame.encode())
+        }
+        let end = MediaFrame.endOfStream(streamId: 8, codec: .h264, ptsUs: 2_000)
+        task.push(frame: try end.encode())
+
+        let received = await waitForMetric(manager) { $0.receivedMediaFrames == 4 }
+        XCTAssertTrue(received)
+        let metrics = await manager.metrics()
+        XCTAssertEqual(metrics.droppedBackpressureFrames, 1)
+        let frames = await collectMediaFrames(mediaStream, limit: 3)
+        XCTAssertEqual(frames?.map(\.frame.header.streamId), [7, 8, 8])
+        XCTAssertEqual(frames?.map(\.frame.payload.count), [payload.count, payload.count, 0])
+        XCTAssertEqual(frames?.last?.frame, end)
         await manager.disconnect()
     }
 

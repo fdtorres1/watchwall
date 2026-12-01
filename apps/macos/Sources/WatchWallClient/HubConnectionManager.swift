@@ -52,7 +52,7 @@ public struct URLSessionWebSocketTransport: WebSocketTransport {
         // `URLSessionTask.delegate` is weak, so the wrapper below owns the delegate for the task's lifetime.
         let redirectDelegate = HubRedirectPolicyDelegate(
             allowInsecureRemoteTransport: allowInsecureRemoteTransport,
-            originalURL: request.url
+            originalURL: request.url?.deletingLastPathComponent()
         )
         task.delegate = redirectDelegate
         return URLSessionWebSocketSessionTask(task: task, redirectDelegate: redirectDelegate)
@@ -213,10 +213,17 @@ private final class MediaFrameQueue: Sendable {
     private struct Entry: Sendable {
         var prefix: [ScopedMediaFrame]
         let frame: ScopedMediaFrame
+
+        var byteCount: Int { prefix.reduce(Self.byteCount(of: frame)) { $0 + Self.byteCount(of: $1) } }
+
+        static func byteCount(of frame: ScopedMediaFrame) -> Int {
+            WatchWallBinaryProtocol.headerLength + frame.frame.payload.count
+        }
     }
 
     private struct State: Sendable {
         var entries: [Entry] = []
+        var bufferedBytes = 0
         var overflowedStreams: Set<StreamSubscriptionInstance> = []
         var finished = false
         var waiter: CheckedContinuation<ScopedMediaFrame?, Never>?
@@ -224,21 +231,29 @@ private final class MediaFrameQueue: Sendable {
 
         mutating func popFirst() -> ScopedMediaFrame? {
             guard !entries.isEmpty else { return nil }
-            if !entries[0].prefix.isEmpty { return entries[0].prefix.removeFirst() }
-            return entries.removeFirst().frame
+            let frame = entries[0].prefix.isEmpty ? entries.removeFirst().frame : entries[0].prefix.removeFirst()
+            bufferedBytes -= Entry.byteCount(of: frame)
+            return frame
         }
 
         mutating func purgeAll() {
             entries.removeAll()
+            bufferedBytes = 0
             overflowedStreams.removeAll()
         }
     }
 
     private let capacity: Int
+    private let maxBufferedBytes: Int
     private let lock: OSAllocatedUnfairLock<State>
 
-    init(maxBufferedFrames: Int, onTermination: @escaping @Sendable () -> Void) {
+    init(
+        maxBufferedFrames: Int,
+        maxBufferedBytes: Int,
+        onTermination: @escaping @Sendable () -> Void
+    ) {
         capacity = max(maxBufferedFrames, 1)
+        self.maxBufferedBytes = max(maxBufferedBytes, 0)
         lock = OSAllocatedUnfairLock(initialState: State(onTermination: onTermination))
     }
 
@@ -255,22 +270,27 @@ private final class MediaFrameQueue: Sendable {
 
             let recovering = state.overflowedStreams.contains(subscription)
             if recovering, !flags.isKeyframe, !flags.isEndOfStream { return (1, nil, nil) }
-            guard state.waiter != nil || state.entries.count < capacity else {
+            // Playback EOS is a terminal marker that follows every accepted frame even when the queue is full.
+            guard flags.isEndOfStream || state.entries.count < capacity else {
                 state.overflowedStreams.insert(subscription)
                 return (1, nil, nil)
             }
 
             var entry = Entry(prefix: [], frame: scoped)
-            if recovering {
-                state.overflowedStreams.remove(subscription)
-                if !flags.isEndOfStream {
-                    let prefix = standaloneParamSets.map(Self.markingDiscontinuity)
-                    entry = Entry(prefix: prefix, frame: Self.markingDiscontinuity(scoped))
-                }
+            if recovering, !flags.isEndOfStream {
+                let prefix = standaloneParamSets.map(Self.markingDiscontinuity)
+                entry = Entry(prefix: prefix, frame: Self.markingDiscontinuity(scoped))
             }
+            let entryBytes = entry.byteCount
+            guard flags.isEndOfStream || state.entries.isEmpty || entryBytes <= maxBufferedBytes - state.bufferedBytes else {
+                state.overflowedStreams.insert(subscription)
+                return (1, nil, nil)
+            }
+            state.overflowedStreams.remove(subscription)
 
             guard let waiter = state.waiter else {
                 state.entries.append(entry)
+                state.bufferedBytes += entryBytes
                 return (0, nil, nil)
             }
             state.waiter = nil
@@ -279,16 +299,18 @@ private final class MediaFrameQueue: Sendable {
             // Keep the rest of the recovery in one slot while waking an already waiting consumer.
             let first = entry.prefix.removeFirst()
             state.entries.insert(entry, at: 0)
+            state.bufferedBytes += entryBytes - Entry.byteCount(of: first)
             return (0, waiter, first)
         }
         waiter?.resume(returning: readyFrame)
         return dropped
     }
 
-    func purge(streamId: UInt32) {
+    func purge(subscription: StreamSubscriptionInstance) {
         lock.withLock { state in
-            state.entries.removeAll { $0.frame.subscription.streamId == streamId }
-            state.overflowedStreams = state.overflowedStreams.filter { $0.streamId != streamId }
+            state.entries.removeAll { $0.frame.subscription == subscription }
+            state.bufferedBytes = state.entries.reduce(0) { $0 + $1.byteCount }
+            state.overflowedStreams.remove(subscription)
         }
     }
 
@@ -358,6 +380,7 @@ public actor HubConnectionManager {
     private struct ActiveSubscription {
         let instance: StreamSubscriptionInstance
         let cameraId: CameraId
+        let isPlayback: Bool
     }
 
     private var endpoint: HubEndpoint
@@ -369,6 +392,7 @@ public actor HubConnectionManager {
     private var state: ConnectionState = .disconnected
     private var nextSubscriptionSequence: UInt64 = 0
     private var activeSubscriptionsByStreamId: [UInt32: ActiveSubscription] = [:]
+    private var activeSdPlaybackBySessionId: [String: (cameraId: CameraId, subscription: StreamSubscriptionInstance)] = [:]
     private var eagerlyUnsubscribedByRequestId: [String: StreamSubscriptionInstance?] = [:]
     private var counters = HubConnectionMetrics()
     private var subscribers: [UUID: EventSubscriber] = [:]
@@ -519,15 +543,16 @@ public actor HubConnectionManager {
 
     /// A new independent stream of decoded media frames for currently subscribed streams.
     ///
-    /// Buffers at most `maxBufferedFrames` entries (minimum 1). A recovery keyframe and its standalone
-    /// parameter sets occupy one entry and are delivered as separate frames.
+    /// Buffers up to `maxBufferedFrames` entries and 32 MiB, with room for at least one entry.
+    /// A recovery keyframe and its standalone parameter sets occupy one entry and are delivered as separate frames.
     ///
     /// When the queue is full the *new* frame is dropped (the queue keeps its oldest, still-decodable frames), and
     /// that stream is marked overflowed: delta frames are then discarded until the next keyframe. The keyframe is
     /// preceded by the stream's latest standalone parameter sets when needed. Each recovery frame carries
     /// ``FrameFlags/discontinuity`` so the consumer flushes and resynchronizes. Drops are counted in
     /// ``HubConnectionMetrics/droppedBackpressureFrames``.
-    /// End-of-stream markers purge the stream's buffered frames and are reported via ``HubEvent/streamEnded(streamId:subscription:)``.
+    /// Live end-of-stream markers purge the subscription's buffered frames. Playback end-of-stream markers
+    /// follow the buffered frames, even when the queue is full. Both are reported on the control stream.
     ///
     /// Socket teardown discards buffered frames. Set `finishOnDisconnect` to also finish the stream on teardown.
     public func makeMediaFrameStream(
@@ -549,9 +574,13 @@ public actor HubConnectionManager {
         return AsyncStream(unfolding: { await queue.next() }, onCancel: { queue.finish(discardBuffered: true) })
     }
 
-    private func makeMediaFrameQueue(maxBufferedFrames: Int, finishOnDisconnect: Bool) -> MediaFrameQueue {
+    private func makeMediaFrameQueue(
+        maxBufferedFrames: Int,
+        maxBufferedBytes: Int = 32 * 1024 * 1024,
+        finishOnDisconnect: Bool
+    ) -> MediaFrameQueue {
         let id = UUID()
-        let queue = MediaFrameQueue(maxBufferedFrames: maxBufferedFrames) { [weak self] in
+        let queue = MediaFrameQueue(maxBufferedFrames: maxBufferedFrames, maxBufferedBytes: maxBufferedBytes) { [weak self] in
             Task { await self?.removeMediaSubscriber(id) }
         }
         mediaSubscribers[id] = MediaSubscriber(queue: queue, finishOnDisconnect: finishOnDisconnect)
@@ -566,26 +595,16 @@ public actor HubConnectionManager {
         mediaSubscribers[id] = nil
     }
 
-    /// Purges cached and queued frames for one stream, or every stream when `nil`.
-    private func forgetMediaState(for streamId: UInt32?) {
-        if let streamId {
-            annexBParamSetCacheByStreamId[streamId] = nil
-            standaloneParamSetsByStreamId[streamId] = nil
-            lastFrameWasPictureByStreamId[streamId] = nil
-            for subscriber in mediaSubscribers.values {
-                subscriber.queue?.purge(streamId: streamId)
-            }
-        } else {
-            annexBParamSetCacheByStreamId.removeAll()
-            standaloneParamSetsByStreamId.removeAll()
-            lastFrameWasPictureByStreamId.removeAll()
-            for (id, subscriber) in mediaSubscribers {
-                if subscriber.finishOnDisconnect {
-                    subscriber.queue?.finish(discardBuffered: true)
-                    mediaSubscribers[id] = nil
-                } else {
-                    subscriber.queue?.purgeAll()
-                }
+    private func forgetAllMediaState() {
+        annexBParamSetCacheByStreamId.removeAll()
+        standaloneParamSetsByStreamId.removeAll()
+        lastFrameWasPictureByStreamId.removeAll()
+        for (id, subscriber) in mediaSubscribers {
+            if subscriber.finishOnDisconnect {
+                subscriber.queue?.finish(discardBuffered: true)
+                mediaSubscribers[id] = nil
+            } else {
+                subscriber.queue?.purgeAll()
             }
         }
     }
@@ -619,6 +638,7 @@ public actor HubConnectionManager {
         generation += 1
         let currentGeneration = generation
         activeSubscriptionsByStreamId.removeAll()
+        activeSdPlaybackBySessionId.removeAll()
         handshakeCompleted = false
         handshakeTask?.cancel()
         handshakeTask = nil
@@ -693,8 +713,9 @@ public actor HubConnectionManager {
         socket?.cancel(closeCode: closeCode, reason: nil)
         socket = nil
         activeSubscriptionsByStreamId.removeAll()
+        activeSdPlaybackBySessionId.removeAll()
         eagerlyUnsubscribedByRequestId.removeAll()
-        forgetMediaState(for: nil)
+        forgetAllMediaState()
     }
 
     // MARK: Receive loop
@@ -776,7 +797,7 @@ public actor HubConnectionManager {
             setState(.connected(hubVersion: hubVersion, auth: auth))
             subscription = nil
         case let .streamSubscribed(cameraId, streamId, _, _):
-            subscription = beginSubscription(cameraId: cameraId, streamId: streamId)
+            subscription = beginSubscription(cameraId: cameraId, streamId: streamId, isPlayback: false)
         case let .streamUnsubscribed(cameraId, streamId):
             if let requestId = envelope.requestId,
                let eager = eagerlyUnsubscribedByRequestId.removeValue(forKey: requestId) {
@@ -785,9 +806,18 @@ public actor HubConnectionManager {
                 subscription = endSubscription(cameraId: cameraId, streamId: streamId)
             }
         case let .sdPlaybackStarted(session):
-            subscription = beginSubscription(cameraId: session.cameraId, streamId: session.streamId)
-        case let .sdPlaybackStopped(cameraId, _, streamId):
-            subscription = endSubscription(cameraId: cameraId, streamId: streamId)
+            let instance = beginSubscription(cameraId: session.cameraId, streamId: session.streamId, isPlayback: true)
+            activeSdPlaybackBySessionId[session.sessionId] = (session.cameraId, instance)
+            subscription = instance
+        case let .sdPlaybackStopped(cameraId, sessionId, streamId):
+            if let tracked = activeSdPlaybackBySessionId.removeValue(forKey: sessionId),
+               tracked.cameraId == cameraId,
+               streamId == 0 || streamId == tracked.subscription.streamId,
+               activeSubscriptionsByStreamId[tracked.subscription.streamId]?.instance == tracked.subscription {
+                subscription = endSubscription(cameraId: cameraId, streamId: tracked.subscription.streamId)
+            } else {
+                subscription = nil
+            }
         case let .authStateChanged(auth, _, _):
             if case let .connected(hubVersion, _) = state {
                 setState(.connected(hubVersion: hubVersion, auth: auth))
@@ -799,20 +829,28 @@ public actor HubConnectionManager {
         emit(.serverEnvelope(envelope, subscription: subscription))
     }
 
-    private func beginSubscription(cameraId: CameraId, streamId: UInt32) -> StreamSubscriptionInstance {
-        if activeSubscriptionsByStreamId[streamId] != nil {
-            forgetMediaState(for: streamId)
+    private func beginSubscription(cameraId: CameraId, streamId: UInt32, isPlayback: Bool) -> StreamSubscriptionInstance {
+        if let previous = activeSubscriptionsByStreamId[streamId] {
+            _ = endSubscription(cameraId: previous.cameraId, streamId: streamId)
         }
         nextSubscriptionSequence += 1
         let instance = StreamSubscriptionInstance(streamId: streamId, sequence: nextSubscriptionSequence)
-        activeSubscriptionsByStreamId[streamId] = ActiveSubscription(instance: instance, cameraId: cameraId)
+        activeSubscriptionsByStreamId[streamId] = ActiveSubscription(instance: instance, cameraId: cameraId, isPlayback: isPlayback)
         return instance
     }
 
-    private func endSubscription(cameraId: CameraId, streamId: UInt32) -> StreamSubscriptionInstance? {
+    private func endSubscription(cameraId: CameraId, streamId: UInt32, discardBuffered: Bool = true) -> StreamSubscriptionInstance? {
         guard let active = activeSubscriptionsByStreamId[streamId], active.cameraId == cameraId else { return nil }
         activeSubscriptionsByStreamId[streamId] = nil
-        forgetMediaState(for: streamId)
+        activeSdPlaybackBySessionId = activeSdPlaybackBySessionId.filter { $0.value.subscription != active.instance }
+        annexBParamSetCacheByStreamId[streamId] = nil
+        standaloneParamSetsByStreamId[streamId] = nil
+        lastFrameWasPictureByStreamId[streamId] = nil
+        if discardBuffered {
+            for subscriber in mediaSubscribers.values {
+                subscriber.queue?.purge(subscription: active.instance)
+            }
+        }
         return active.instance
     }
 
@@ -863,9 +901,19 @@ public actor HubConnectionManager {
         counters.deliveredMediaFrames += 1
         let flags = frame.header.flags
         if flags.isEndOfStream {
-            _ = endSubscription(cameraId: active.cameraId, streamId: streamId)
+            _ = endSubscription(cameraId: active.cameraId, streamId: streamId, discardBuffered: !active.isPlayback)
             emit(.streamEnded(streamId: streamId, subscription: subscription))
             emit(.mediaFrame(frame, subscription: subscription))
+            if active.isPlayback {
+                // Ignore any EOS payload so a terminal marker cannot bypass the payload budget with media bytes.
+                let marker = frame.payload.isEmpty
+                    ? frame
+                    : MediaFrame.endOfStream(streamId: streamId, codec: frame.header.codec, ptsUs: frame.header.ptsUs)
+                let scoped = ScopedMediaFrame(subscription: subscription, frame: marker)
+                for subscriber in mediaSubscribers.values {
+                    _ = subscriber.queue?.enqueue(scoped, standaloneParamSets: [])
+                }
+            }
             return
         }
         var clearsCacheOnAdmit = false
@@ -1081,6 +1129,36 @@ public actor HubConnectionManager {
         let requestId = nextRequestId()
         try await send(.unsubscribeEvents, requestId: requestId)
         return requestId
+    }
+
+    @discardableResult
+    public func sendPtz(cameraId: CameraId, command: PtzCommand, requestId: String? = nil) async throws -> String {
+        let effectiveRequestId = requestId ?? nextRequestId()
+        try await send(.ptzCommand(cameraId: cameraId, command: command), requestId: effectiveRequestId)
+        return effectiveRequestId
+    }
+
+    @discardableResult
+    public func startSdPlayback(_ request: SdPlaybackStartRequest, requestId: String? = nil) async throws -> String {
+        let effectiveRequestId = requestId ?? nextRequestId()
+        try await send(.startSdPlayback(request: request), requestId: effectiveRequestId)
+        return effectiveRequestId
+    }
+
+    @discardableResult
+    public func stopSdPlayback(_ request: SdPlaybackStopRequest, requestId: String? = nil) async throws -> String {
+        let effectiveRequestId = requestId ?? nextRequestId()
+        try await send(.stopSdPlayback(request: request), requestId: effectiveRequestId)
+        return effectiveRequestId
+    }
+
+    @discardableResult
+    public func submitAuthChallenge(
+        _ submission: AuthChallengeSubmission, requestId: String? = nil
+    ) async throws -> String {
+        let effectiveRequestId = requestId ?? nextRequestId()
+        try await send(.submitAuthChallenge(submission: submission), requestId: effectiveRequestId)
+        return effectiveRequestId
     }
 
     private func nextRequestId() -> String {
