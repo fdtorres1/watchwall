@@ -289,6 +289,49 @@ final class WatchWallAppModelTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(hub.model.decoderStats.keyframesDecoded, 2)
     }
 
+    func testActiveStreamStateRefreshesFromTelemetryAndCameraUpdates() async throws {
+        let hub = try await LiveHub()
+        defer { hub.model.disconnect() }
+
+        let requestId = try await hub.select("cam-a")
+        try hub.socket.push(
+            .streamSubscribed(cameraId: "cam-a", streamId: 7, profile: .p2p, state: .waking),
+            requestId: requestId
+        )
+        let waking = try await waitFor { hub.model.activeStream }
+        XCTAssertEqual(waking.state, .waking)
+        var cameraA = try XCTUnwrap(hub.model.cameras.first { $0.id == "cam-a" })
+        XCTAssertEqual(hub.model.streamState(for: cameraA), .waking)
+
+        try hub.socket.push(.streamTelemetryUpdated(cameraId: "cam-a", telemetry: StreamTelemetry(state: .live, streamId: 7)))
+        try await waitFor { hub.model.activeStream?.state == .live ? true : nil }
+        cameraA = try XCTUnwrap(hub.model.cameras.first { $0.id == "cam-a" })
+        XCTAssertEqual(hub.model.streamState(for: cameraA), .live)
+        XCTAssertEqual(cameraA.stream.state, .live)
+
+        // Mismatched streamId updates the camera record without overwriting the confirmed active stream's state.
+        try hub.socket.push(.streamTelemetryUpdated(cameraId: "cam-a", telemetry: StreamTelemetry(state: .offline, streamId: 99)))
+        try await waitFor { hub.model.cameras.first { $0.id == "cam-a" }?.stream.state == .offline ? true : nil }
+        XCTAssertEqual(hub.model.activeStream?.state, .live)
+
+        let updatedCameraA = CameraInfo(
+            id: "cam-a",
+            name: "cam-a",
+            powerMode: .wired,
+            preferredProfile: .rtsp,
+            stream: StreamTelemetry(state: .reconnecting, streamId: 7)
+        )
+        try hub.socket.push(.cameraUpdated(camera: updatedCameraA))
+        try await waitFor { hub.model.activeStream?.state == .reconnecting ? true : nil }
+        cameraA = try XCTUnwrap(hub.model.cameras.first { $0.id == "cam-a" })
+        XCTAssertEqual(hub.model.streamState(for: cameraA), .reconnecting)
+
+        try hub.socket.push(.streamTelemetryUpdated(cameraId: "cam-a", telemetry: StreamTelemetry(state: .offline, streamId: nil)))
+        try await waitFor { hub.model.activeStream?.state == .offline ? true : nil }
+        cameraA = try XCTUnwrap(hub.model.cameras.first { $0.id == "cam-a" })
+        XCTAssertEqual(hub.model.streamState(for: cameraA), .offline)
+    }
+
     private func assertReplacementDecoded(in model: WatchWallAppModel, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(model.activeStream?.subscription, replacement, file: file, line: line)
         XCTAssertEqual(model.decoderStats.framesDecoded, 1, file: file, line: line)

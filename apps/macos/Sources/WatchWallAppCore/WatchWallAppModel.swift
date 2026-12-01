@@ -37,7 +37,7 @@ public final class WatchWallAppModel {
         let cameraId: CameraId
         let subscription: StreamSubscriptionInstance
         let profile: StreamProfile
-        let state: StreamState
+        var state: StreamState
         var streamId: UInt32 { subscription.streamId }
     }
 
@@ -197,7 +197,7 @@ public final class WatchWallAppModel {
         }
     }
 
-    /// Stream state to show for a camera: the confirmed active stream wins over cached telemetry.
+    /// Stream state to show for a camera: the confirmed active stream reflects its latest telemetry state.
     func streamState(for camera: CameraInfo) -> StreamState {
         if mode == .mockPreview, isMockStreaming, camera.id == selectedCameraId { return .live }
         if let activeStream, activeStream.cameraId == camera.id { return activeStream.state }
@@ -672,6 +672,25 @@ public final class WatchWallAppModel {
             } else {
                 cameras.append(camera)
             }
+            updateActiveStreamState(camera.stream.state, cameraId: camera.id, streamId: camera.stream.streamId)
+        case let .streamTelemetryUpdated(cameraId, telemetry):
+            if let index = cameras.firstIndex(where: { $0.id == cameraId }) {
+                let existing = cameras[index]
+                cameras[index] = CameraInfo(
+                    id: existing.id,
+                    name: existing.name,
+                    model: existing.model,
+                    powerMode: existing.powerMode,
+                    capabilities: existing.capabilities,
+                    preferredProfile: existing.preferredProfile,
+                    stream: telemetry,
+                    batterySolar: existing.batterySolar,
+                    lastSnapshotAtMs: existing.lastSnapshotAtMs,
+                    idleSleepTimeoutSecs: existing.idleSleepTimeoutSecs,
+                    enabled: existing.enabled
+                )
+            }
+            updateActiveStreamState(telemetry.state, cameraId: cameraId, streamId: telemetry.streamId)
         case let .streamSubscribed(cameraId, streamId, profile, state):
             guard cameraId == selectedCameraId,
                   let expectedId = pendingSubscribeRequestId,
@@ -779,6 +798,13 @@ public final class WatchWallAppModel {
                 deferredUnsubscribesByCameraId.removeValue(forKey: cameraId)
             }
         }
+    }
+
+    private func updateActiveStreamState(_ state: StreamState, cameraId: CameraId, streamId: UInt32?) {
+        guard var active = activeStream, active.cameraId == cameraId,
+              streamId == nil || streamId == active.streamId else { return }
+        active.state = state
+        activeStream = active
     }
 
     private func releaseDeferredSubscriptions(
