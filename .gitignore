@@ -1,5 +1,5 @@
 # Local shared build artifacts, caches, temp files, and runtime data
-local/
+/local
 
 # Local environment and machine-specific storage guards (never commit)
 .env
