@@ -245,12 +245,17 @@ export class MediaStreamFramer {
     let keyframe = false;
     let parameterSetsChanged = false;
     const frameDurationUs = ptsUs === undefined ? this.frameDurationUs : undefined;
-    let timestamp = ptsUs ?? (
-      this.lastSourceVideoPtsUs !== undefined && frameDurationUs !== undefined
+    let timestamp: bigint;
+    if (ptsUs !== undefined) {
+      timestamp = ptsUs;
+    } else if (frameDurationUs !== undefined) {
+      timestamp = this.lastSourceVideoPtsUs !== undefined
         ? this.lastSourceVideoPtsUs + frameDurationUs
         // Reserve PTS zero for parameters if the first estimated frame arrives immediately.
-        : (this.streamOriginPtsUs ?? this.elapsedUs()) + (frameDurationUs === undefined ? 0n : 1n)
-    );
+        : (this.streamOriginPtsUs ?? this.elapsedUs()) + 1n;
+    } else {
+      timestamp = this.elapsedUs();
+    }
 
     const emitParameterSets = (): void => {
       if (!parameterSetsChanged) return;

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { MediaStreamFramer } from "../src/media/streamFramer.js";
 import { decodeFrame, FrameFlags } from "../src/protocol/frame.js";
 
@@ -233,4 +234,35 @@ test("EOS honors an explicit codec and follows the last media PTS", () => {
     payloadLen: 0, ptsUs: 0x0102030405060709n,
   });
   assert.equal(framer.flushEndOfStream(2), null);
+});
+
+test("video frames without valid FPS metadata advance by elapsed arrival time", async () => {
+  const withoutFps = new MediaStreamFramer({ streamId: 7, videoCodec: "h264" });
+  const keyframe = withoutFps.pushVideoChunk(bytes(sps, pps, idr)).map(decodeFrame).at(-1);
+  assert.ok(keyframe);
+  await delay(40);
+  const [deltaFrame] = withoutFps.pushVideoChunk(bytes(delta)).map(decodeFrame);
+  assert.ok(deltaFrame);
+  assert.ok(
+    deltaFrame.header.ptsUs - keyframe.header.ptsUs >= 25_000n,
+    `expected >= 25_000 us gap, got ${deltaFrame.header.ptsUs - keyframe.header.ptsUs}`,
+  );
+
+  const invalidFps = new MediaStreamFramer({ streamId: 8, videoCodec: "h264", fps: 0 });
+  const [firstAudio] = invalidFps.pushAudioChunk(audio).map(decodeFrame);
+  assert.ok(firstAudio);
+  await delay(40);
+  const [firstVideo] = invalidFps.pushVideoChunk(bytes(idr)).map(decodeFrame);
+  assert.ok(firstVideo);
+  assert.ok(
+    firstVideo.header.ptsUs - firstAudio.header.ptsUs >= 25_000n,
+    `expected >= 25_000 us gap after audio origin, got ${firstVideo.header.ptsUs - firstAudio.header.ptsUs}`,
+  );
+  await delay(40);
+  const [secondVideo] = invalidFps.pushVideoChunk(bytes(delta)).map(decodeFrame);
+  assert.ok(secondVideo);
+  assert.ok(
+    secondVideo.header.ptsUs - firstVideo.header.ptsUs >= 25_000n,
+    `expected >= 25_000 us gap between video chunks, got ${secondVideo.header.ptsUs - firstVideo.header.ptsUs}`,
+  );
 });
