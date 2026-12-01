@@ -9,11 +9,13 @@ const SERIAL_B = "TESTSERIAL0000B2";
 const SERIAL_C = "TESTSERIAL0000C3";
 
 describe("CameraRegistry", () => {
-  it("derives deterministic IDs across fresh instances", () => {
+  it("derives deterministic IDs across fresh instances and renames", () => {
     const first = new CameraRegistry().registerDevice(SERIAL_A, "Front Door");
     const second = new CameraRegistry().registerDevice(SERIAL_A, "Front Door");
+    const renamedAfterRestart = new CameraRegistry().registerDevice(SERIAL_A, "Entryway");
     assert.equal(first, second);
-    assert.match(first, /^cam-front-door-[0-9a-f]{8}$/);
+    assert.equal(first, renamedAfterRestart);
+    assert.match(first, /^cam-[0-9a-f]{12}$/);
   });
 
   it("is idempotent per serial and keeps the ID when the camera is renamed", () => {
@@ -32,23 +34,16 @@ describe("CameraRegistry", () => {
     assert.equal(registry.getSerial(b), SERIAL_B);
   });
 
-  it("falls back to a hash-only ID when the name has no usable characters", () => {
-    const registry = new CameraRegistry();
-    const id = registry.registerDevice(SERIAL_A, "  ***  ");
-    assert.match(id, /^cam-[0-9a-f]{12}$/);
-  });
-
-  it("slugifies names to lowercase ASCII, collapsed hyphens, max 24 chars", () => {
-    const registry = new CameraRegistry();
-    const id = registry.registerDevice(
+  it("derives the same hash-only ID regardless of punctuation or unicode names", () => {
+    const plain = new CameraRegistry().registerDevice(SERIAL_A, "Porch");
+    const symbols = new CameraRegistry().registerDevice(SERIAL_A, "  ***  ");
+    const unicode = new CameraRegistry().registerDevice(
       SERIAL_A,
       "  Café   --  Ünder the VERY long & winding Porch Roof Cam ",
     );
-    const slug = /^cam-(.+)-[0-9a-f]{8}$/.exec(id)?.[1];
-    assert.ok(slug !== undefined, `unexpected id shape: ${id}`);
-    assert.match(slug, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
-    assert.ok(slug.length <= 24);
-    assert.ok(slug.startsWith("cafe-under-the-very"));
+    assert.equal(symbols, plain);
+    assert.equal(unicode, plain);
+    assert.match(plain, /^cam-[0-9a-f]{12}$/);
   });
 
   it("honours serialToCameraId overrides and supports reverse lookup", () => {

@@ -1,25 +1,11 @@
 import { createHash } from "node:crypto";
 
-const MAX_SLUG_LENGTH = 24;
 const MAX_CAMERA_ID_LENGTH = 64;
 /** URL/path-safe, no whitespace; what a wire camera ID may look like. */
 const CAMERA_ID_PATTERN = /^[A-Za-z0-9._~-]+$/;
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
-}
-
-/** Lowercase ASCII `[a-z0-9-]`, collapsed hyphens, trimmed, max 24 chars. */
-function slugify(name: string): string {
-  const slug = name
-    .normalize("NFKD")
-    .replace(/\p{M}+/gu, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, MAX_SLUG_LENGTH)
-    .replace(/-+$/g, "");
-  return slug;
 }
 
 /** True when `cameraId` embeds the raw serial (case-insensitive). */
@@ -75,10 +61,11 @@ export class CameraRegistry {
   }
 
   /**
-   * Registers a device and returns its public camera ID. Idempotent: an already
-   * registered serial keeps its ID even if the camera is renamed later.
+   * Registers a device and returns its public camera ID. Derived default IDs
+   * depend only on the immutable hardware serial so renaming a camera and
+   * restarting the bridge preserves its ID.
    */
-  registerDevice(serial: string, name: string): string {
+  registerDevice(serial: string, _name = ""): string {
     if (typeof serial !== "string" || serial.length === 0) {
       throw new Error("serial must be a non-empty string");
     }
@@ -88,7 +75,7 @@ export class CameraRegistry {
     }
 
     const override = this.overrides.get(serial);
-    const cameraId = override ?? this.deriveCameraId(serial, name);
+    const cameraId = override ?? this.deriveCameraId(serial);
     this.serialToId.set(serial, cameraId);
     this.idToSerial.set(cameraId, serial);
     return cameraId;
@@ -125,20 +112,9 @@ export class CameraRegistry {
     this.idToSerial.clear();
   }
 
-  private deriveCameraId(serial: string, name: string): string {
+  private deriveCameraId(serial: string): string {
     const digest = sha256Hex(serial);
-    const slug = slugify(name);
-
-    const bases: string[] = [];
-    if (slug !== "") {
-      bases.push(`cam-${slug}-${digest.slice(0, 8)}`);
-    }
-    // Fallbacks: used when there is no usable name, or the name/hash happens to
-    // contain the serial. Longer hash prefixes make accidental overlap with a
-    // (very short) serial ever less likely.
-    for (const length of [12, 16, 24, 32, 64]) {
-      bases.push(`cam-${digest.slice(0, length)}`);
-    }
+    const bases = [12, 16, 24, 32, 64].map((length) => `cam-${digest.slice(0, length)}`);
 
     for (const base of bases) {
       if (leaksSerial(base, serial)) {
