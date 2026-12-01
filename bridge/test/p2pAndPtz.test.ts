@@ -118,7 +118,8 @@ test("battery livestream frames media and stops on the default idle timer", { ti
     [FrameFlags.END_OF_STREAM, 1, Buffer.alloc(0)],
   ] as const;
   assert.equal(frames.length, expected.length);
-  let lastPts = -1n;
+  const lastPtsByCodec = new Map<number, bigint>();
+  let maxMediaPts = -1n;
   for (const [index, [flags, codec, payload]] of expected.entries()) {
     const frame = frames[index];
     assert.ok(frame);
@@ -126,8 +127,17 @@ test("battery livestream frames media and stops on the default idle timer", { ti
       version: 1, flags, codec, streamId: 11, payloadLen: payload.length, ptsUs: frame.header.ptsUs,
     });
     assert.deepEqual(Buffer.from(frame.payload), payload);
-    assert.ok(frame.header.ptsUs > lastPts);
-    lastPts = frame.header.ptsUs;
+    assert.ok(frame.header.ptsUs >= 0n);
+    if (flags === FrameFlags.END_OF_STREAM) {
+      assert.ok(frame.header.ptsUs > maxMediaPts);
+    } else {
+      const prevTrackPts = lastPtsByCodec.get(codec) ?? -1n;
+      assert.ok(frame.header.ptsUs > prevTrackPts);
+      lastPtsByCodec.set(codec, frame.header.ptsUs);
+      if (frame.header.ptsUs > maxMediaPts) {
+        maxMediaPts = frame.header.ptsUs;
+      }
+    }
   }
   assert.deepEqual(stopped, [{ camera_id: batteryId, stream_id: 11, reason: "idle_timeout" }]);
   assert.deepEqual(calls, [["start", syntheticBattery, { highDef: false }], ["stop", syntheticBattery]]);

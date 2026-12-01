@@ -113,18 +113,44 @@ test("initial discontinuity is applied to the first emitted video frame only", (
   assert.deepEqual(initialDelta.map(({ header }) => header.flags), [FrameFlags.DISCONTINUITY]);
 });
 
-test("AAC frames preserve payload and advance PTS monotonically across codecs", () => {
+test("AAC frames preserve payload and advance PTS monotonically per track", () => {
   const framer = new MediaStreamFramer({ streamId: 7, videoCodec: "h264", fps: 25 });
   const encoded = [
     ...framer.pushVideoChunk(bytes(idr), 500n),
+    ...framer.pushAudioChunk(audio, 500n),
     ...framer.pushAudioChunk(audio, 100n),
-    ...framer.pushAudioChunk(audio, 501n),
     ...framer.pushVideoChunk(bytes(delta)),
   ];
   const frames = encoded.map(decodeFrame);
-  assert.deepEqual(frames.map(({ header }) => header.ptsUs), [500n, 501n, 502n, 40500n]);
+  assert.deepEqual(frames.map(({ header }) => header.ptsUs), [500n, 500n, 501n, 40500n]);
   assert.deepEqual(frames.map(({ header }) => header.codec), [1, 3, 3, 1]);
   assert.deepEqual(frames[1]?.payload, audio);
+});
+
+test("burst audio after buffered video advances by ADTS sample duration instead of clamping to video PTS", () => {
+  let overloaded = false;
+  const framer = new MediaStreamFramer({
+    streamId: 7, videoCodec: "h264", fps: 25, shouldDropNonKeyframe: () => overloaded,
+  });
+  const videoFrames = [
+    ...framer.pushVideoChunk(bytes(idr)),
+    ...Array.from({ length: 24 }, () => framer.pushVideoChunk(bytes(delta))).flat(),
+  ].map(decodeFrame);
+  const firstVideo = videoFrames[0];
+  const lastVideo = videoFrames.at(-1);
+  assert.ok(firstVideo && lastVideo);
+  assert.equal(lastVideo.header.ptsUs - firstVideo.header.ptsUs, 960_000n);
+
+  const audioFrames = Array.from({ length: 25 }, () => framer.pushAudioChunk(audio)).flat().map(decodeFrame);
+  assert.equal(audioFrames.length, 25);
+  assert.equal(audioFrames[0]?.header.ptsUs, firstVideo.header.ptsUs);
+  assert.equal(audioFrames.at(-1)?.header.ptsUs, firstVideo.header.ptsUs + 557_278n);
+
+  overloaded = true;
+  assert.deepEqual(framer.pushAudioChunk(audio), []);
+  overloaded = false;
+  const resumedAudio = framer.pushAudioChunk(audio).map(decodeFrame);
+  assert.equal(resumedAudio[0]?.header.ptsUs, firstVideo.header.ptsUs + (26n * 1024n * 1_000_000n) / 44_100n);
 });
 
 test("backpressure drops delta video and AAC while preserving parameter sets, IDR, and EOS", () => {

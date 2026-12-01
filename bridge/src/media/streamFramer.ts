@@ -11,8 +11,53 @@ export interface MediaStreamFramerOptions {
   streamId: number;
   videoCodec: "h264" | "h265";
   fps?: number;
+  audioSampleRateHz?: number;
   initialDiscontinuity?: boolean;
   shouldDropNonKeyframe?: () => boolean;
+}
+
+const ADTS_SAMPLE_RATES = [
+  96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350,
+] as const;
+const ADTS_SAMPLES_PER_FRAME = 1024n;
+const DEFAULT_AUDIO_SAMPLE_RATE_HZ = 16_000;
+
+function parseAdtsChunk(
+  chunk: Uint8Array,
+  fallbackSampleRateHz: number,
+): { sampleRateHz: number; samplesInChunk: bigint } {
+  let offset = 0;
+  let frames = 0;
+  let sampleRateHz: number | undefined;
+
+  while (offset + 7 <= chunk.length) {
+    const b0 = chunk[offset];
+    const b1 = chunk[offset + 1];
+    const b2 = chunk[offset + 2];
+    const b3 = chunk[offset + 3];
+    const b4 = chunk[offset + 4];
+    const b5 = chunk[offset + 5];
+    if (
+      b0 === undefined || b1 === undefined || b2 === undefined ||
+      b3 === undefined || b4 === undefined || b5 === undefined ||
+      b0 !== 0xff || (b1 & 0xf0) !== 0xf0
+    ) {
+      break;
+    }
+    const rate = ADTS_SAMPLE_RATES[(b2 >> 2) & 0x0f];
+    const frameLength = ((b3 & 0x03) << 11) | (b4 << 3) | ((b5 >> 5) & 0x07);
+    if (rate === undefined || frameLength < 7 || offset + frameLength > chunk.length) {
+      break;
+    }
+    sampleRateHz ??= rate;
+    frames += 1;
+    offset += frameLength;
+  }
+
+  if (frames > 0 && offset === chunk.length && sampleRateHz !== undefined) {
+    return { sampleRateHz, samplesInChunk: BigInt(frames) * ADTS_SAMPLES_PER_FRAME };
+  }
+  return { sampleRateHz: fallbackSampleRateHz, samplesInChunk: ADTS_SAMPLES_PER_FRAME };
 }
 
 interface StartCode {
@@ -51,12 +96,18 @@ export class MediaStreamFramer {
   private readonly parameterSets = new Map<number, ParameterSet>();
   private readonly clockOriginNs = process.hrtime.bigint();
   private readonly frameDurationUs: bigint | undefined;
+  private readonly fallbackAudioSampleRateHz: number;
   private readonly fragments: Uint8Array[] = [];
   private fragmentLength = 0;
   private fragmentPtsUs: bigint | undefined;
   private splitPrefix: Uint8Array = new Uint8Array();
-  private lastPtsUs = -1n;
+  private streamOriginPtsUs: bigint | undefined;
+  private lastVideoPtsUs = -1n;
+  private lastAudioPtsUs = -1n;
   private lastSourceVideoPtsUs: bigint | undefined;
+  private audioOriginPtsUs: bigint | undefined;
+  private audioSampleRateHz: number | undefined;
+  private audioSamplesAccumulated = 0n;
   private discontinuityPending: boolean;
   private droppedDuringBackpressure = false;
   private ended = false;
@@ -64,11 +115,15 @@ export class MediaStreamFramer {
   constructor(private readonly options: MediaStreamFramerOptions) {
     this.videoCodec = options.videoCodec === "h264" ? 1 : 2;
     this.discontinuityPending = options.initialDiscontinuity ?? false;
-    const { fps } = options;
+    const { fps, audioSampleRateHz } = options;
     if (fps !== undefined && Number.isFinite(fps) && fps > 0) {
       const duration = Math.round(1_000_000 / fps);
       if (Number.isSafeInteger(duration)) this.frameDurationUs = BigInt(Math.max(1, duration));
     }
+    this.fallbackAudioSampleRateHz =
+      audioSampleRateHz !== undefined && Number.isFinite(audioSampleRateHz) && audioSampleRateHz > 0
+        ? Math.round(audioSampleRateHz)
+        : DEFAULT_AUDIO_SAMPLE_RATE_HZ;
   }
 
   /**
@@ -105,21 +160,47 @@ export class MediaStreamFramer {
   }
 
   pushAudioChunk(chunk: Uint8Array, ptsUs?: bigint): Uint8Array[] {
-    if (this.ended || chunk.length === 0 || this.options.shouldDropNonKeyframe?.()) return [];
-    const timestamp = this.nextPts(ptsUs ?? this.elapsedUs());
+    if (this.ended || chunk.length === 0) return [];
+    const { sampleRateHz, samplesInChunk } = parseAdtsChunk(chunk, this.fallbackAudioSampleRateHz);
+    let candidatePtsUs: bigint;
+    if (ptsUs !== undefined) {
+      candidatePtsUs = this.nextAudioPts(ptsUs);
+      this.streamOriginPtsUs ??= candidatePtsUs;
+      this.audioOriginPtsUs = candidatePtsUs;
+      this.audioSampleRateHz = sampleRateHz;
+      this.audioSamplesAccumulated = samplesInChunk;
+    } else {
+      if (this.audioOriginPtsUs === undefined) {
+        this.streamOriginPtsUs ??= this.elapsedUs();
+        this.audioOriginPtsUs = this.streamOriginPtsUs;
+        this.audioSampleRateHz = sampleRateHz;
+        this.audioSamplesAccumulated = 0n;
+      } else if (this.audioSampleRateHz !== undefined && this.audioSampleRateHz !== sampleRateHz) {
+        this.audioOriginPtsUs = this.currentAudioTimelinePtsUs(this.audioSampleRateHz);
+        this.audioSampleRateHz = sampleRateHz;
+        this.audioSamplesAccumulated = 0n;
+      }
+      candidatePtsUs = this.nextAudioPts(this.currentAudioTimelinePtsUs(sampleRateHz));
+      this.audioSamplesAccumulated += samplesInChunk;
+    }
+
+    if (this.options.shouldDropNonKeyframe?.()) return [];
+    this.lastAudioPtsUs = candidatePtsUs;
     const frame = encodeFrame({
       streamId: this.options.streamId,
       codec: codecNameToWire("aac"),
       flags: FrameFlags.NONE,
-      ptsUs: timestamp,
+      ptsUs: candidatePtsUs,
     }, chunk);
-    this.lastPtsUs = timestamp;
     return [frame];
   }
 
   flushEndOfStream(codec: Codec = this.videoCodec): Uint8Array | null {
     if (this.ended) return null;
-    const frame = encodeEndOfStreamFrame(this.options.streamId, codec, this.nextPts(this.elapsedUs()));
+    const lastMediaPtsUs = this.lastVideoPtsUs >= this.lastAudioPtsUs ? this.lastVideoPtsUs : this.lastAudioPtsUs;
+    const elapsed = this.elapsedUs();
+    const eosPtsUs = elapsed > lastMediaPtsUs ? elapsed : lastMediaPtsUs + 1n;
+    const frame = encodeEndOfStreamFrame(this.options.streamId, codec, eosPtsUs);
     this.ended = true;
     this.clearFragments();
     this.parameterSets.clear();
@@ -136,15 +217,24 @@ export class MediaStreamFramer {
     return (process.hrtime.bigint() - this.clockOriginNs) / 1000n;
   }
 
-  private nextPts(candidate: bigint): bigint {
-    return candidate > this.lastPtsUs ? candidate : this.lastPtsUs + 1n;
+  private currentAudioTimelinePtsUs(sampleRateHz: number): bigint {
+    const origin = this.audioOriginPtsUs ?? 0n;
+    return origin + (this.audioSamplesAccumulated * 1_000_000n) / BigInt(sampleRateHz);
+  }
+
+  private nextVideoPts(candidate: bigint): bigint {
+    return candidate > this.lastVideoPtsUs ? candidate : this.lastVideoPtsUs + 1n;
+  }
+
+  private nextAudioPts(candidate: bigint): bigint {
+    return candidate > this.lastAudioPtsUs ? candidate : this.lastAudioPtsUs + 1n;
   }
 
   private emitVideo(payload: Uint8Array, flags: number, timestamp: bigint): Uint8Array {
     if (this.discontinuityPending) flags |= FrameFlags.DISCONTINUITY;
-    const ptsUs = this.nextPts(timestamp);
+    const ptsUs = this.nextVideoPts(timestamp);
     const frame = encodeFrame({ streamId: this.options.streamId, codec: this.videoCodec, flags, ptsUs }, payload);
-    this.lastPtsUs = ptsUs;
+    this.lastVideoPtsUs = ptsUs;
     this.discontinuityPending = false;
     return frame;
   }
@@ -159,7 +249,7 @@ export class MediaStreamFramer {
       this.lastSourceVideoPtsUs !== undefined && frameDurationUs !== undefined
         ? this.lastSourceVideoPtsUs + frameDurationUs
         // Reserve PTS zero for parameters if the first estimated frame arrives immediately.
-        : this.elapsedUs() + (frameDurationUs === undefined ? 0n : 1n)
+        : (this.streamOriginPtsUs ?? this.elapsedUs()) + (frameDurationUs === undefined ? 0n : 1n)
     );
 
     const emitParameterSets = (): void => {
@@ -175,6 +265,7 @@ export class MediaStreamFramer {
 
     const emitAccessUnit = (): void => {
       if (units.length === 0) return;
+      this.streamOriginPtsUs ??= timestamp;
       this.lastSourceVideoPtsUs = timestamp;
       if (keyframe) {
         let flags: number = FrameFlags.KEYFRAME;
