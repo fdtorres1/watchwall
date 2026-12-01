@@ -7,7 +7,8 @@ use watchwall_protocol::{
     AuthChallengeResponse, AuthChallengeSubmission, AuthState, AuthStatusResponse,
     CameraCapability, CameraId, CameraInfo, EventKind, EventRecord, PowerMode, PtzCommand,
     PtzCommandResponse, SdPlaybackSession, SdPlaybackStartRequest, SdPlaybackStopRequest,
-    SdRecordingListRequest, SdRecordingListResponse, SnapshotMetadata, WsServerMessage,
+    SdRecordingListRequest, SdRecordingListResponse, SnapshotMetadata, StreamTelemetry,
+    WsServerMessage,
 };
 
 use crate::config::HubConfig;
@@ -338,6 +339,17 @@ impl AppState {
             },
         );
         Ok(stored)
+    }
+
+    /// Broadcasts stream telemetry to WebSocket listeners for the camera.
+    pub fn broadcast_stream_telemetry(&self, camera_id: &str, telemetry: StreamTelemetry) {
+        self.bus.publish(
+            Some(camera_id.to_owned()),
+            WsServerMessage::StreamTelemetryUpdated {
+                camera_id: camera_id.to_owned(),
+                telemetry,
+            },
+        );
     }
 
     /// Persist a snapshot in SQLite and broadcast `SnapshotUpdated`.
