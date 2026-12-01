@@ -13,14 +13,18 @@ export interface PtzHandlerOptions {
 }
 
 interface Step {
-  serial: string;
-  starting?: Promise<void>;
   stopping?: Promise<void>;
   timer?: NodeJS.Timeout;
 }
 
+interface CameraSteps {
+  serial: string;
+  starting: Set<Promise<void>>;
+  active?: Step;
+}
+
 export class PtzHandler {
-  private readonly steps = new Map<string, Step>();
+  private readonly steps = new Map<string, CameraSteps>();
   private disposed = false;
 
   constructor(private readonly options: PtzHandlerOptions) {}
@@ -35,7 +39,8 @@ export class PtzHandler {
       return { camera_id: cameraId, accepted: false, message: "preset_id must not be empty" };
     }
 
-    this.clearStep(cameraId);
+    const steps = this.steps.get(cameraId);
+    const previousStep = steps?.active;
     try {
       switch (command.action) {
         case "step":
@@ -54,6 +59,9 @@ export class PtzHandler {
           await adapter.calibratePtz(serial);
           break;
       }
+      if (command.action !== "step" && steps && previousStep) {
+        this.clearStep(cameraId, steps, previousStep);
+      }
       return { camera_id: cameraId, accepted: true };
     } catch {
       throw new BridgeOperationError({ code: "upstream_error", message: "Could not execute the PTZ command" });
@@ -63,34 +71,41 @@ export class PtzHandler {
   private async step(cameraId: string, serial: string, command: Extract<PtzCommand, { action: "step" }>): Promise<void> {
     const { adapter, maxStepDurationMs = 10_000 } = this.options;
     const { duration_ms: durationMs, speed } = command;
-    if (durationMs === undefined || durationMs <= 0) {
-      await adapter.panAndTilt(serial, command.direction, { durationMs, speed });
-      return;
-    }
-
-    const step: Step = { serial };
-    this.steps.set(cameraId, step);
+    const steps: CameraSteps = this.steps.get(cameraId) ?? { serial, starting: new Set() };
+    const previousStep = steps.active;
+    const starting = adapter.panAndTilt(serial, command.direction, { durationMs, speed });
+    steps.starting.add(starting);
+    this.steps.set(cameraId, steps);
     try {
-      step.starting = adapter.panAndTilt(serial, command.direction, { durationMs, speed });
-      await step.starting;
-    } catch (error) {
-      if (this.steps.get(cameraId) === step) this.steps.delete(cameraId);
-      throw error;
-    } finally {
-      step.starting = undefined;
-    }
-    if (this.steps.get(cameraId) === step) {
+      await starting;
+      if (this.steps.get(cameraId) !== steps || (steps.active && steps.active !== previousStep)) return;
+      if (previousStep) this.clearStep(cameraId, steps, previousStep);
+      if (durationMs === undefined || durationMs <= 0) return;
+
+      const step: Step = {};
+      steps.active = step;
       step.timer = setTimeout(async () => {
         step.stopping = this.stopStep(cameraId, serial);
         await step.stopping;
-        if (this.steps.get(cameraId) === step) this.steps.delete(cameraId);
+        this.clearStep(cameraId, steps, step);
       }, Math.min(durationMs, maxStepDurationMs));
+    } finally {
+      steps.starting.delete(starting);
+      this.removeIdleSteps(cameraId, steps);
     }
   }
 
-  private clearStep(cameraId: string): void {
-    clearTimeout(this.steps.get(cameraId)?.timer);
-    this.steps.delete(cameraId);
+  private clearStep(cameraId: string, steps: CameraSteps, step: Step): void {
+    if (steps.active !== step) return;
+    clearTimeout(step.timer);
+    steps.active = undefined;
+    this.removeIdleSteps(cameraId, steps);
+  }
+
+  private removeIdleSteps(cameraId: string, steps: CameraSteps): void {
+    if (!steps.active && steps.starting.size === 0 && this.steps.get(cameraId) === steps) {
+      this.steps.delete(cameraId);
+    }
   }
 
   private async stopStep(cameraId: string, serial: string): Promise<void> {
@@ -103,18 +118,23 @@ export class PtzHandler {
 
   async stopAll(): Promise<void> {
     const active = [...this.steps];
-    for (const [cameraId] of active) this.clearStep(cameraId);
+    this.steps.clear();
 
-    await Promise.allSettled(active.map(async ([cameraId, step]) => {
-      if (step.stopping) return step.stopping;
-      // The adapter can send the move after asynchronous station setup.
-      if (step.starting) await step.starting.catch(() => {});
-      await this.stopStep(cameraId, step.serial);
+    await Promise.allSettled(active.map(async ([cameraId, steps]) => {
+      clearTimeout(steps.active?.timer);
+      const stopping = steps.active && (steps.active.stopping ?? this.stopStep(cameraId, steps.serial));
+      if (steps.starting.size === 0) return stopping;
+
+      // A replacement can send a move after the first stop, during station setup.
+      await Promise.allSettled(steps.starting);
+      await stopping;
+      await this.stopStep(cameraId, steps.serial);
     }));
   }
 
   dispose(): void {
     this.disposed = true;
-    for (const cameraId of this.steps.keys()) this.clearStep(cameraId);
+    for (const steps of this.steps.values()) clearTimeout(steps.active?.timer);
+    this.steps.clear();
   }
 }

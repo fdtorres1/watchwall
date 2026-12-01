@@ -45,6 +45,27 @@ test("standalone H.264 parameter sets and following IDR emit immediately", () =>
   assert.deepEqual(keyframe.map(({ payload }) => payload), [bytes(idr)]);
 });
 
+test("parameter-only video chunks do not consume an estimated frame interval", () => {
+  const framer = new MediaStreamFramer({ streamId: 7, videoCodec: "h264", fps: 25 });
+  const [first] = framer.pushVideoChunk(bytes(idr)).map(decodeFrame);
+  assert.ok(first);
+  const parameters = framer.pushVideoChunk(bytes(sps, pps)).map(decodeFrame);
+  assert.deepEqual(parameters.map(({ header }) => header.flags), [FrameFlags.PARAM_SET]);
+  const next = framer.pushVideoChunk(bytes(idr)).map(decodeFrame);
+  assert.deepEqual(next.map(({ header }) => header.ptsUs), [first.header.ptsUs + 40_000n]);
+});
+
+test("estimated video PTS advances for each access unit in one chunk", () => {
+  const framer = new MediaStreamFramer({ streamId: 7, videoCodec: "h264", fps: 25 });
+  const frames = framer.pushVideoChunk(bytes(idr, sps, pps, delta)).map(decodeFrame);
+  assert.deepEqual(frames.map(({ header }) => header.flags), [
+    FrameFlags.KEYFRAME, FrameFlags.PARAM_SET, FrameFlags.NONE,
+  ]);
+  const [first, , second] = frames;
+  assert.ok(first && second);
+  assert.equal(second.header.ptsUs, first.header.ptsUs + 40_000n);
+});
+
 test("Annex B parsing preserves split start codes and explicitly fragmented access units", () => {
   const framer = new MediaStreamFramer({ streamId: 7, videoCodec: "h264" });
   assert.deepEqual(framer.pushVideoChunk(Uint8Array.of(0)), []);
@@ -153,6 +174,27 @@ test("deltas stay dropped after backpressure clears until a keyframe, which carr
   ]);
   const resumed = framer.pushVideoChunk(bytes(delta)).map(decodeFrame);
   assert.deepEqual(resumed.map(({ header }) => header.flags), [FrameFlags.NONE]);
+});
+
+test("recovery video PTS includes the time of dropped access units", () => {
+  let overloaded = false;
+  const framer = new MediaStreamFramer({
+    streamId: 7, videoCodec: "h264", fps: 25, shouldDropNonKeyframe: () => overloaded,
+  });
+  const first = framer.pushVideoChunk(bytes(sps, pps, idr)).map(decodeFrame).at(-1);
+  assert.ok(first);
+  overloaded = true;
+  assert.deepEqual(framer.pushVideoChunk(bytes(delta)), []);
+  assert.deepEqual(framer.pushVideoChunk(bytes(delta)), []);
+  overloaded = false;
+  framer.pushAudioChunk(audio, first.header.ptsUs + 10_000n);
+  assert.deepEqual(framer.pushVideoChunk(bytes(delta)), []);
+  assert.deepEqual(framer.pushVideoChunk(bytes(delta)), []);
+
+  const recovery = framer.pushVideoChunk(bytes(idr)).map(decodeFrame);
+  assert.deepEqual(recovery.map(({ header }) => [header.flags, header.ptsUs]), [
+    [FrameFlags.KEYFRAME | FrameFlags.DISCONTINUITY, first.header.ptsUs + 200_000n],
+  ]);
 });
 
 test("EOS honors an explicit codec and follows the last media PTS", () => {

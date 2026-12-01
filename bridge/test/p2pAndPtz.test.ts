@@ -17,7 +17,7 @@ const parameters = Buffer.from([0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]);
 const keyframe = Buffer.from([0, 0, 1, 0x65, 0x88]);
 const aac = Buffer.from([0xff, 0xf1, 0x50]);
 
-function fixture() {
+function fixture(maxStepDurationMs = 10) {
   const events = new EventEmitter();
   const calls: unknown[][] = [];
   const logger = createLogger({ write: () => {} });
@@ -82,7 +82,7 @@ function fixture() {
       events.emit("stopped");
     },
   });
-  const ptz = new PtzHandler({ ...options, maxStepDurationMs: 10 });
+  const ptz = new PtzHandler({ ...options, maxStepDurationMs });
   return {
     events, calls, batteryId, wiredId, video, audio, p2p, ptz, frames, stopped, adapter,
     disableWake: () => { wake = false; },
@@ -278,6 +278,55 @@ test("PTZ disposal during a slow command prevents a late timer", async () => {
   await step;
   await delay(20);
   assert.deepEqual(calls, []);
+});
+
+test("a rejected PTZ preset preserves the original safety timer", { timeout: 2_000 }, async (t) => {
+  const { adapter, events, calls, wiredId, ptz } = fixture(40);
+  t.after(() => ptz.dispose());
+  adapter.goToPreset = async () => { throw new Error("Invalid preset id"); };
+
+  const halt = once(events, "halt");
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 40 });
+  await assert.rejects(ptz.execute(wiredId, { action: "preset", preset_id: "5" }), withCode("upstream_error"));
+  assert.equal(calls.length, 1);
+  await halt;
+  assert.deepEqual(calls.slice(1), [["halt", syntheticWired]]);
+});
+
+test("PTZ stopAll still stops the original move after a rejected preset", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture();
+  t.after(() => ptz.dispose());
+  adapter.goToPreset = async () => { throw new Error("Invalid preset id"); };
+
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 5000 });
+  await assert.rejects(ptz.execute(wiredId, { action: "preset", preset_id: "5" }), withCode("upstream_error"));
+  await ptz.stopAll();
+  await delay(25);
+  assert.deepEqual(calls.slice(1), [["halt", syntheticWired]]);
+});
+
+test("PTZ stopAll stops the current move and any replacement that starts after it", async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture();
+  t.after(() => ptz.dispose());
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 5000 });
+  let complete!: () => void;
+  const gate = new Promise<void>((resolve) => { complete = resolve; });
+  const panAndTilt = adapter.panAndTilt;
+  adapter.panAndTilt = async (...args) => {
+    await gate;
+    await panAndTilt(...args);
+  };
+
+  const step = ptz.execute(wiredId, { action: "step", direction: "up", duration_ms: 5000 });
+  const stopping = ptz.stopAll();
+  try {
+    assert.deepEqual(calls.at(-1), ["halt", syntheticWired]);
+  } finally {
+    complete();
+  }
+  await Promise.all([step, stopping]);
+  await delay(25);
+  assert.deepEqual(calls.map(([action]) => action), ["pan", "halt", "pan", "halt"]);
 });
 
 test("PTZ stopAll immediately stops a bounded move and clears its timer", async (t) => {

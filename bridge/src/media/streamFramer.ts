@@ -56,7 +56,7 @@ export class MediaStreamFramer {
   private fragmentPtsUs: bigint | undefined;
   private splitPrefix: Uint8Array = new Uint8Array();
   private lastPtsUs = -1n;
-  private lastVideoPtsUs: bigint | undefined;
+  private lastSourceVideoPtsUs: bigint | undefined;
   private discontinuityPending: boolean;
   private droppedDuringBackpressure = false;
   private ended = false;
@@ -145,7 +145,6 @@ export class MediaStreamFramer {
     const ptsUs = this.nextPts(timestamp);
     const frame = encodeFrame({ streamId: this.options.streamId, codec: this.videoCodec, flags, ptsUs }, payload);
     this.lastPtsUs = ptsUs;
-    this.lastVideoPtsUs = ptsUs;
     this.discontinuityPending = false;
     return frame;
   }
@@ -155,10 +154,12 @@ export class MediaStreamFramer {
     const units: Uint8Array[] = [];
     let keyframe = false;
     let parameterSetsChanged = false;
-    const timestamp = ptsUs ?? (
-      this.lastVideoPtsUs !== undefined && this.frameDurationUs !== undefined
-        ? this.lastVideoPtsUs + this.frameDurationUs
-        : this.elapsedUs()
+    const frameDurationUs = ptsUs === undefined ? this.frameDurationUs : undefined;
+    let timestamp = ptsUs ?? (
+      this.lastSourceVideoPtsUs !== undefined && frameDurationUs !== undefined
+        ? this.lastSourceVideoPtsUs + frameDurationUs
+        // Reserve PTS zero for parameters if the first estimated frame arrives immediately.
+        : this.elapsedUs() + (frameDurationUs === undefined ? 0n : 1n)
     );
 
     const emitParameterSets = (): void => {
@@ -166,12 +167,15 @@ export class MediaStreamFramer {
       const sets = [...this.parameterSets.entries()]
         .sort(([left], [right]) => left - right)
         .map(([, { unit }]) => unit);
-      frames.push(this.emitVideo(Buffer.concat(sets), FrameFlags.PARAM_SET, timestamp));
+      // Place metadata before the next estimated access unit without consuming its PTS.
+      const parameterPts = frameDurationUs === undefined ? timestamp : this.lastSourceVideoPtsUs ?? timestamp - 1n;
+      frames.push(this.emitVideo(Buffer.concat(sets), FrameFlags.PARAM_SET, parameterPts));
       parameterSetsChanged = false;
     };
 
     const emitAccessUnit = (): void => {
       if (units.length === 0) return;
+      this.lastSourceVideoPtsUs = timestamp;
       if (keyframe) {
         let flags: number = FrameFlags.KEYFRAME;
         if (this.droppedDuringBackpressure) {
@@ -189,6 +193,7 @@ export class MediaStreamFramer {
       }
       units.length = 0;
       keyframe = false;
+      if (frameDurationUs !== undefined) timestamp += frameDurationUs;
     };
 
     let start = findStartCode(bytes, 0);
