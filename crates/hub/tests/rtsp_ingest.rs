@@ -48,6 +48,7 @@ enum Behavior {
     Inband,
     Drop,
     DropAfterGop,
+    StallVideo,
 }
 
 struct Server {
@@ -98,7 +99,9 @@ async fn serve(
     let mut input = Vec::new();
     let mut buf = [0; 4096];
     let mut playing = false;
-    let mut tick = tokio::time::interval(Duration::from_millis(35));
+    let stall_video = matches!(behavior, Behavior::StallVideo);
+    let packet_interval = Duration::from_millis(if stall_video { 20 } else { 35 });
+    let mut tick = tokio::time::interval(packet_interval);
     let mut frame = 0u32;
     let mut video_seq = 100u16;
     let mut audio_seq = 200u16;
@@ -136,7 +139,7 @@ async fn serve(
                             if request.contains("trackID=1") { audio_channel = channel; } else { video_channel = channel; }
                             ("200 OK", format!("Session: synthetic-session;timeout=60\r\nTransport: RTP/AVP/TCP;unicast;interleaved={channels};ssrc=12345678\r\n"), String::new())
                         },
-                        "PLAY" => { playing = true; tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(150), Duration::from_millis(35)); ("200 OK", format!("Session: synthetic-session\r\nRTP-Info: url=rtsp://{addr}/live/trackID=0;seq=100;rtptime=0\r\n"), String::new()) },
+                        "PLAY" => { playing = true; tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(150), packet_interval); ("200 OK", format!("Session: synthetic-session\r\nRTP-Info: url=rtsp://{addr}/live/trackID=0;seq=100;rtptime=0\r\n"), String::new()) },
                         "OPTIONS" => ("200 OK", "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n".to_owned(), String::new()),
                         _ => ("200 OK", "Session: synthetic-session\r\n".to_owned(), String::new()),
                     }};
@@ -157,13 +160,14 @@ async fn serve(
                 } else if key && !matches!(behavior, Behavior::H265) {
                     if send_rtp(&mut socket, video_channel, 96, &mut video_seq, ts, false, &[0x7c, 0x85, 0x88]).await.is_err() { return; }
                     if send_rtp(&mut socket, video_channel, 96, &mut video_seq, ts, true, &[0x7c, 0x45, 0x84]).await.is_err() { return; }
-                } else {
+                } else if !stall_video {
                     let nal: &[u8] = if matches!(behavior, Behavior::H265) { if key { &[38, 1, 0x80] } else { &[2, 1, 0x80] } } else { &[0x41, 0x9a, 0x20] };
                     if send_rtp(&mut socket, video_channel, 96, &mut video_seq, ts, true, nal).await.is_err() { return; }
                 }
-                if audio && frame > 0 {
+                if audio && (frame > 0 || stall_video) {
                     // AAC-LC stereo silence, generated from a synthetic silent source.
-                    if send_rtp(&mut socket, audio_channel, 97, &mut audio_seq, frame * 1544, true, &[0, 16, 0, 48, 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]).await.is_err() { return; }
+                    let audio_ts = frame * if stall_video { 1024 } else { 1544 };
+                    if send_rtp(&mut socket, audio_channel, 97, &mut audio_seq, audio_ts, true, &[0, 16, 0, 48, 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]).await.is_err() { return; }
                 }
                 frame += 1;
             }
@@ -212,11 +216,10 @@ fn camera(url: String) -> RtspCameraConfig {
     }
 }
 fn setup(dir: &TempDir, camera: RtspCameraConfig) -> Arc<AppState> {
-    let config = HubConfig {
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        data_dir: dir.path().into(),
-        rtsp_cameras: vec![camera],
-        rtsp_ingest: RtspIngestConfig {
+    setup_with_ingest(
+        dir,
+        camera,
+        RtspIngestConfig {
             connect_timeout: Duration::from_secs(2),
             read_timeout: Duration::from_secs(2),
             initial_backoff: Duration::from_millis(25),
@@ -225,6 +228,18 @@ fn setup(dir: &TempDir, camera: RtspCameraConfig) -> Arc<AppState> {
             telemetry_interval: Duration::from_millis(100),
             teardown_timeout: Duration::from_millis(500),
         },
+    )
+}
+fn setup_with_ingest(
+    dir: &TempDir,
+    camera: RtspCameraConfig,
+    rtsp_ingest: RtspIngestConfig,
+) -> Arc<AppState> {
+    let config = HubConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        data_dir: dir.path().into(),
+        rtsp_cameras: vec![camera],
+        rtsp_ingest,
         ..HubConfig::default()
     };
     Arc::new(AppState::with_backend(
@@ -541,6 +556,81 @@ async fn dropout_exponential_backoff_offline_recovery_discontinuity_and_eos() {
         }
     }
     assert_eq!(states.last(), Some(&StreamState::Idle));
+}
+
+#[tokio::test]
+async fn stalled_video_with_active_audio_triggers_timeout_and_reconnect() {
+    let server = Server::start(vec![Behavior::StallVideo, Behavior::H264], true, false).await;
+    let dir = TempDir::new().unwrap();
+    let state = setup_with_ingest(
+        &dir,
+        camera(server.url()),
+        RtspIngestConfig {
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_millis(250),
+            initial_backoff: Duration::from_millis(25),
+            max_backoff: Duration::from_millis(100),
+            offline_after_failures: 3,
+            telemetry_interval: Duration::from_millis(50),
+            teardown_timeout: Duration::from_millis(500),
+        },
+    );
+    let mut notices = state.bus.subscribe();
+    let hub = spawn_hub(Arc::clone(&state)).await.unwrap();
+    let mut viewer = socket(hub.addr).await;
+
+    let params = frame(&mut viewer).await;
+    assert!(params.header.flags.contains(FrameFlags::PARAM_SET));
+    let stream_id = params.header.stream_id;
+    let key = frame(&mut viewer).await;
+    assert!(key.header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(key.header.stream_id, stream_id);
+    assert!(key.header.pts_us >= params.header.pts_us);
+
+    let resume_flags = FrameFlags::PARAM_SET | FrameFlags::DISCONTINUITY;
+    let resumed = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut last_pts = key.header.pts_us;
+        let mut audio_frames = 0;
+        loop {
+            let next = frame(&mut viewer).await;
+            assert_eq!(next.header.stream_id, stream_id);
+            assert!(next.header.pts_us >= last_pts);
+            last_pts = next.header.pts_us;
+            if next.header.flags.contains(resume_flags) {
+                assert!(
+                    audio_frames >= 3,
+                    "expected ongoing AAC while video stalled"
+                );
+                break next;
+            }
+            assert_eq!(next.header.codec, MediaCodec::Aac);
+            audio_frames += 1;
+        }
+    })
+    .await
+    .expect("stalled video should reconnect despite ongoing AAC");
+    let recovered_key = frame(&mut viewer).await;
+    assert!(recovered_key.header.flags.contains(FrameFlags::KEYFRAME));
+    assert_eq!(recovered_key.header.stream_id, stream_id);
+    assert!(recovered_key.header.pts_us >= resumed.header.pts_us);
+    assert!(server.times.lock().unwrap().len() >= 2);
+
+    let mut states = Vec::new();
+    while let Ok(notice) = notices.try_recv() {
+        if let WsServerMessage::StreamTelemetryUpdated { telemetry, .. } = notice.message {
+            states.push(telemetry.state);
+        }
+    }
+    let mut observed = states.iter().copied();
+    for expected in [
+        StreamState::Live,
+        StreamState::Reconnecting,
+        StreamState::Live,
+    ] {
+        assert!(observed.any(|state| state == expected), "{states:?}");
+    }
+    drop(viewer);
+    hub.shutdown().await.unwrap();
 }
 
 #[tokio::test]

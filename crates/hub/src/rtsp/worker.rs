@@ -388,33 +388,40 @@ impl CameraIngest {
         let interval = self.ingest.telemetry_interval;
         let mut telemetry_ticker = time::interval_at(Instant::now() + interval, interval);
         telemetry_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        // Telemetry ticks must not extend the timeout for the pending read.
-        let mut read_deadline = Instant::now() + self.ingest.read_timeout;
+        let mut video_deadline = Instant::now() + self.ingest.read_timeout;
 
         loop {
+            if Instant::now() >= video_deadline {
+                return SessionOutcome::Failed("video stream timed out".into());
+            }
             let next = tokio::select! {
                 biased;
                 _ = wait_for_shutdown(shutdown_rx) => return SessionOutcome::Shutdown,
+                _ = time::sleep_until(video_deadline) => {
+                    return SessionOutcome::Failed("video stream timed out".into());
+                }
                 _ = telemetry_ticker.tick(), if media.live => {
                     self.broadcast_telemetry();
                     continue;
                 }
-                next = time::timeout_at(read_deadline, tracks.demuxed.next()) => next,
+                next = tracks.demuxed.next() => next,
             };
             let item = match next {
-                Err(_) => return SessionOutcome::Failed("read timed out".into()),
-                Ok(None) => return SessionOutcome::Failed("RTSP stream ended".into()),
-                Ok(Some(Err(err))) => {
+                None => return SessionOutcome::Failed("RTSP stream ended".into()),
+                Some(Err(err)) => {
                     return SessionOutcome::Failed(redact_error_text(&err.to_string()));
                 }
-                Ok(Some(Ok(item))) => item,
+                Some(Ok(item)) => item,
             };
-            read_deadline = Instant::now() + self.ingest.read_timeout;
 
             match item {
                 CodecItem::VideoFrame(frame) if frame.stream_id() == tracks.video_idx => {
-                    if let Err(err) = media.publish_video(self, &tracks, frame, progress) {
-                        return SessionOutcome::Failed(redact_error_text(&err.to_string()));
+                    match media.publish_video(self, &tracks, frame, progress) {
+                        Ok(true) => video_deadline = Instant::now() + self.ingest.read_timeout,
+                        Ok(false) => {}
+                        Err(err) => {
+                            return SessionOutcome::Failed(redact_error_text(&err.to_string()));
+                        }
                     }
                 }
                 CodecItem::AudioFrame(frame)
@@ -522,7 +529,7 @@ impl SessionMedia {
         tracks: &SessionTracks,
         frame: VideoFrame,
         progress: &mut WorkerProgress,
-    ) -> Result<(), HubError> {
+    ) -> Result<bool, HubError> {
         let camera_id = &camera.camera_id;
         let video_codec = tracks.video_codec;
         let refresh_params = frame.has_new_parameters() || self.current_param_sets.is_none();
@@ -540,7 +547,7 @@ impl SessionMedia {
                     reason = %redact_error_text(&err.to_string()),
                     "skipping malformed rtsp video access unit"
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
         if let Some(param_sets) = converted
@@ -550,7 +557,7 @@ impl SessionMedia {
             self.update_param_sets(param_sets);
         }
         if !converted.has_vcl_nal || (!self.live && !converted.is_keyframe) {
-            return Ok(());
+            return Ok(false);
         }
 
         let pts_us = progress.pts.normalize_video(frame.timestamp());
@@ -587,7 +594,7 @@ impl SessionMedia {
             progress.needs_discontinuity_on_resume = false;
             camera.broadcast_telemetry();
         }
-        Ok(())
+        Ok(true)
     }
 }
 

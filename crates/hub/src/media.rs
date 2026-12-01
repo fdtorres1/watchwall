@@ -658,11 +658,14 @@ impl MediaHub {
             state.height = None;
         } else {
             state.state = StreamState::Live;
-            state.last_frame_at = Some(now);
             if codec.is_video() {
                 state.video_codec = Some(codec);
+                state.last_frame_at = Some(now);
             } else if codec.is_audio() {
                 state.audio_codec = Some(codec);
+                if state.video_codec.is_none() {
+                    state.last_frame_at = Some(now);
+                }
             }
         }
         state.estimator.record(&frame, now);
@@ -911,6 +914,35 @@ mod tests {
 
     fn pts(frames: &[FanoutFrame]) -> Vec<u64> {
         frames.iter().map(|f| f.header.pts_us).collect()
+    }
+
+    #[test]
+    fn frame_age_tracks_video_when_present_and_audio_otherwise() {
+        let hub = big_hub();
+        let audio_only = "audio-only";
+        let aac = |camera_id, pts| {
+            hub.publish_frame(camera_id, MediaCodec::Aac, FrameFlags::NONE, pts, &[0])
+                .unwrap();
+        };
+        key(&hub, 1, 64);
+        aac(audio_only, 1);
+        let pause = Duration::from_millis(15);
+        std::thread::sleep(pause);
+
+        aac(CAM, 2);
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!(telemetry.audio_codec, Some(MediaCodec::Aac));
+        assert!(telemetry.last_frame_age_ms.unwrap() >= pause.as_millis() as u64);
+
+        let before_refresh = Instant::now();
+        delta(&hub, 3, 64);
+        aac(audio_only, 2);
+        for camera_id in [CAM, audio_only] {
+            let telemetry = hub.telemetry(camera_id).unwrap();
+            let age_ms = telemetry.last_frame_age_ms.unwrap();
+            assert!(age_ms <= before_refresh.elapsed().as_millis() as u64);
+        }
+        assert_eq!(hub.telemetry(audio_only).unwrap().video_codec, None);
     }
 
     #[tokio::test]
