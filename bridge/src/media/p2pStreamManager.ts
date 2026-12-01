@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import type { AdapterLiveStream, AdapterStreamMetadata, EufyClientAdapter } from "../eufy/adapter.js";
 import type { CameraRegistry } from "../eufy/cameraRegistry.js";
 import { codecNameToWire, encodeEndOfStreamFrame } from "../protocol/frame.js";
@@ -6,6 +7,38 @@ import type {
 } from "../protocol/types.js";
 import type { Logger } from "../util/logger.js";
 import { MediaStreamFramer } from "./streamFramer.js";
+
+function ignoreStreamError(): void {}
+
+function detachUpstreamStream(
+  stream: Readable | undefined,
+  closeEmitted: boolean,
+  cleanupListeners?: () => void,
+): void {
+  if (!stream) return;
+  if (!closeEmitted) {
+    // Keep a defensive error listener until "close" emits so a concurrent or
+    // queued error on the paired stream cannot become an uncaught exception.
+    const cleanup = (): void => {
+      stream.off("error", ignoreStreamError);
+      stream.off("close", cleanup);
+    };
+    stream.on("error", ignoreStreamError);
+    stream.once("close", cleanup);
+    // destroy(err) sets stream.closed = true synchronously before nextTick emits
+    // "error"/"close". Scheduling an unref'd setImmediate cleanup handles both
+    // queued nextTick errors (nextTick runs before setImmediate) and streams
+    // whose "close" already fired in an earlier turn (avoiding leaked listeners).
+    if (stream.closed) {
+      setImmediate(cleanup).unref();
+    }
+  }
+  cleanupListeners?.();
+  stream.pause();
+  if (!stream.destroyed) {
+    stream.destroy();
+  }
+}
 
 export class BridgeOperationError extends Error {
   constructor(readonly bridgeError: BridgeError) {
@@ -84,8 +117,8 @@ export class AdapterStreamSessions {
   };
 
   private stopOrphan(serial: string, stream: AdapterLiveStream): void {
-    stream.videoStream.pause().destroy();
-    stream.audioStream?.pause().destroy();
+    detachUpstreamStream(stream.videoStream, false);
+    detachUpstreamStream(stream.audioStream, false);
     void this.stopUpstream(serial);
   }
 
@@ -125,6 +158,8 @@ export class AdapterStreamSessions {
       let startTimer: NodeJS.Timeout;
       let idleTimer: NodeJS.Timeout | undefined;
       let resumeTask: NodeJS.Immediate | undefined;
+      let videoCloseEmitted = false;
+      let audioCloseEmitted = false;
 
       const releaseReservation = (): void => {
         // Stopping by serial can affect a new stream until the old start command settles.
@@ -138,8 +173,12 @@ export class AdapterStreamSessions {
         clearTimeout(startTimer);
         clearTimeout(idleTimer);
         if (resumeTask) clearImmediate(resumeTask);
-        upstream?.videoStream.off("data", onVideo).off("end", onEnd).off("close", onEnd).off("error", onError);
-        upstream?.audioStream?.off("data", onAudio).off("error", onError);
+        detachUpstreamStream(upstream?.videoStream, videoCloseEmitted, () => {
+          upstream?.videoStream.off("data", onVideo).off("end", onEnd).off("close", onVideoClose).off("error", onError);
+        });
+        detachUpstreamStream(upstream?.audioStream, audioCloseEmitted, () => {
+          upstream?.audioStream?.off("data", onAudio).off("close", onAudioClose).off("error", onError);
+        });
         if (wasPending) {
           reject(error ?? new BridgeOperationError({
             code: "upstream_error", message: "Stream stopped before it started", retryable: true,
@@ -167,6 +206,13 @@ export class AdapterStreamSessions {
 
       const onEnd = (): void => {
         void finish("stream_ended", true);
+      };
+      const onVideoClose = (): void => {
+        videoCloseEmitted = true;
+        onEnd();
+      };
+      const onAudioClose = (): void => {
+        audioCloseEmitted = true;
       };
       const onError = (): void => {
         void finish("stream_error", true);
@@ -228,8 +274,8 @@ export class AdapterStreamSessions {
           }
           upstream = stream;
           const { videoStream, audioStream } = stream;
-          videoStream.pause().on("end", onEnd).on("close", onEnd).on("error", onError);
-          audioStream?.pause().on("error", onError);
+          videoStream.pause().on("end", onEnd).once("close", onVideoClose).on("error", onError);
+          audioStream?.pause().once("close", onAudioClose).on("error", onError);
           if (videoStream.destroyed || videoStream.readableEnded || audioStream?.errored) onEnd();
           else activate();
         },

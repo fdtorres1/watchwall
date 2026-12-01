@@ -239,7 +239,11 @@ test("a rejected P2P command after a start event cleans up and reports a safe up
     return true;
   });
   assert.deepEqual(p2p.getActiveStreamIds(), []);
+  assert.equal(video.listenerCount("data"), 0);
+  await nextTurn();
+  assert.equal(video.closed, true);
   assert.equal(video.listenerCount("error"), 0);
+  assert.equal(video.listenerCount("close"), 0);
   assert.deepEqual(frames, []);
   assert.deepEqual(stopped, []);
 });
@@ -562,4 +566,42 @@ test("PTZ safety timer still stops original step if a slow replacement rejects a
     ["pan", syntheticWired, "left", { durationMs: 15, speed: undefined }],
     ["halt", syntheticWired],
   ]);
+});
+
+test("simultaneous video and audio stream errors emit one EOS without uncaught exceptions", { timeout: 2_000 }, async (t) => {
+  const first = fixture();
+  t.after(() => first.p2p.dispose());
+  await first.p2p.startStream({ cameraId: first.wiredId, streamId: 18, profile: "p2p" });
+  const firstEnd = once(first.events, "stopped");
+  first.video.destroy(new Error("video failed"));
+  first.audio.destroy(new Error("audio failed"));
+  await firstEnd;
+  await nextTurn();
+  assert.deepEqual(first.stopped, [{ camera_id: first.wiredId, stream_id: 18, reason: "stream_error" }]);
+  assert.deepEqual(first.frames.map(({ header }) => header.flags), [FrameFlags.END_OF_STREAM]);
+  assert.deepEqual(first.calls.at(-1), ["stop", syntheticWired]);
+  assert.equal(first.video.closed, true);
+  assert.equal(first.audio.closed, true);
+  for (const event of ["data", "end", "close", "error"]) {
+    assert.equal(first.video.listenerCount(event), 0);
+    assert.equal(first.audio.listenerCount(event), 0);
+  }
+
+  const second = fixture();
+  t.after(() => second.p2p.dispose());
+  await second.p2p.startStream({ cameraId: second.wiredId, streamId: 19, profile: "p2p" });
+  const secondEnd = once(second.events, "stopped");
+  second.audio.destroy(new Error("audio failed"));
+  second.video.destroy(new Error("video failed"));
+  await secondEnd;
+  await nextTurn();
+  assert.deepEqual(second.stopped, [{ camera_id: second.wiredId, stream_id: 19, reason: "stream_error" }]);
+  assert.deepEqual(second.frames.map(({ header }) => header.flags), [FrameFlags.END_OF_STREAM]);
+  assert.deepEqual(second.calls.at(-1), ["stop", syntheticWired]);
+  assert.equal(second.video.closed, true);
+  assert.equal(second.audio.closed, true);
+  for (const event of ["data", "end", "close", "error"]) {
+    assert.equal(second.video.listenerCount(event), 0);
+    assert.equal(second.audio.listenerCount(event), 0);
+  }
 });

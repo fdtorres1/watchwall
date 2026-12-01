@@ -3,7 +3,7 @@
   "compilerOptions": {
     "noEmit": false,
     "rootDir": ".",
-    "outDir": "dist/test-out",
+    "outDir": "../local/bridge/test-out",
     "sourceMap": true
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]

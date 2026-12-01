@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import test from "node:test";
 import type { AdapterLiveStream, AdapterSdRecording, EufyClientAdapter } from "../src/eufy/adapter.js";
 import { CameraRegistry } from "../src/eufy/cameraRegistry.js";
@@ -179,8 +180,14 @@ test("an upstream SD stop detaches media without sending another upstream stop",
     camera_id: cameraId, session_id: session.session_id, stream_id: 22, reason: "upstream_stopped",
   }]);
   assert.deepEqual(frames.map(({ header }) => header.flags), [FrameFlags.END_OF_STREAM]);
+  assert.equal(videoStream.listenerCount("data"), 0);
+  assert.equal(videoStream.listenerCount("end"), 0);
+  assert.equal(audioStream?.listenerCount("data"), 0);
+  await nextTurn();
+  assert.equal(videoStream.closed, true);
+  assert.equal(audioStream?.closed, true);
   for (const event of ["data", "end", "close", "error"]) assert.equal(videoStream.listenerCount(event), 0);
-  for (const event of ["data", "error"]) assert.equal(audioStream?.listenerCount(event), 0);
+  for (const event of ["data", "end", "close", "error"]) assert.equal(audioStream?.listenerCount(event), 0);
   const next = await playback.startPlayback(22, request);
   assert.notEqual(next.session_id, session.session_id);
 });

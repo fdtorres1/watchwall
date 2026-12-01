@@ -3,15 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "main": "dist/index.js",
+  "main": "../local/bridge/dist/index.js",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
-    "test": "tsc -p tsconfig.test.json && node --test dist/test-out/test/*.test.js",
+    "build": "node scripts/link-build-runtime.mjs --clean-dist && tsc -p tsconfig.build.json",
+    "test": "node scripts/link-build-runtime.mjs --clean-test && tsc -p tsconfig.test.json && node --test ../local/bridge/test-out/test/*.test.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "node dist/index.js"
+    "start": "node scripts/link-build-runtime.mjs && node ../local/bridge/dist/index.js"
   },
   "dependencies": {
     "eufy-security-client": "3.8.0",

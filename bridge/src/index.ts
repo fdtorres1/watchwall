@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { computeAccountHash } from "./auth/authManager.js";
@@ -91,7 +92,17 @@ async function main(): Promise<void> {
   logger.info("IPC server listening", { port: address.port });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+function isMainEntry(entryArg: string | undefined): boolean {
+  if (!entryArg) return false;
+  const resolved = path.resolve(entryArg);
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(resolved)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(resolved).href;
+  }
+}
+
+if (isMainEntry(process.argv[1])) {
   void main().catch(() => {
     createLogger().error("Bridge startup failed");
     process.exitCode = 1;

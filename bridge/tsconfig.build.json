@@ -3,7 +3,7 @@
   "compilerOptions": {
     "noEmit": false,
     "rootDir": "src",
-    "outDir": "dist",
+    "outDir": "../local/bridge/dist",
     "declaration": true,
     "sourceMap": true
   },
