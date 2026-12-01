@@ -2,8 +2,11 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 use watchwall_hub::config::HubConfig;
+use watchwall_hub::rtsp::RtspIngestManager;
 use watchwall_hub::state::{AppState, MockCameraBackend};
 use watchwall_hub::store::HubStore;
 use watchwall_hub::{build_router, health_response};
@@ -21,7 +24,15 @@ async fn main() -> ExitCode {
     }
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    // Only the hub's RTSP diagnostics have passed through credential redaction.
+    let _ = tracing_subscriber::registry()
+        .with(filter_fn(|metadata| {
+            let target = metadata.target();
+            target != "retina" && !target.starts_with("retina::")
+        }))
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .try_init();
 
     if let Err(err) = run(&args).await {
         eprintln!("watchwall-hub error: {err}");
@@ -64,17 +75,33 @@ async fn run(args: &[String]) -> Result<(), String> {
         .local_addr()
         .map_err(|err| format!("failed to read listener address: {err}"))?;
 
+    let rtsp_manager = if state.config.rtsp_cameras.is_empty() {
+        None
+    } else {
+        Some(
+            RtspIngestManager::spawn_configured(Arc::clone(&state))
+                .await
+                .map_err(|err| err.to_string())?,
+        )
+    };
+
     tracing::info!(
         bind_addr = %local_addr,
         auth_enabled = state.config.requires_auth(),
         mock_streams = state.config.mock_streams,
+        rtsp_cameras = state.config.rtsp_cameras.len(),
         data_dir = %state.config.data_dir.display(),
         "watchwall-hub listening"
     );
 
     let app = build_router(Arc::clone(&state));
     let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            if let Some(manager) = rtsp_manager {
+                manager.shutdown().await;
+            }
+        })
         .await
         .map_err(|err| format!("server exited with error: {err}"));
 

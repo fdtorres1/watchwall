@@ -249,8 +249,11 @@ struct CameraState {
     active_profile: Option<StreamProfile>,
     video_codec: Option<MediaCodec>,
     audio_codec: Option<MediaCodec>,
+    width: Option<u32>,
+    height: Option<u32>,
     gop: GopCache,
     subscribers: HashMap<u64, Subscriber>,
+    persistent_ingests: u32,
     last_seq: u64,
     published_frames: u64,
     total_dropped_frames: u64,
@@ -267,8 +270,11 @@ impl CameraState {
             active_profile: None,
             video_codec: None,
             audio_codec: None,
+            width: None,
+            height: None,
             gop: GopCache::new(),
             subscribers: HashMap::new(),
+            persistent_ingests: 0,
             last_seq: 0,
             published_frames: 0,
             total_dropped_frames: 0,
@@ -279,7 +285,10 @@ impl CameraState {
     }
 
     fn telemetry(&self) -> StreamTelemetry {
-        let last_frame_age_ms = if self.state == StreamState::Live {
+        let last_frame_age_ms = if matches!(
+            self.state,
+            StreamState::Live | StreamState::Reconnecting | StreamState::Offline
+        ) {
             self.last_frame_at
                 .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
         } else {
@@ -291,8 +300,8 @@ impl CameraState {
             stream_id: self.stream_id,
             video_codec: self.video_codec,
             audio_codec: self.audio_codec,
-            width: None,
-            height: None,
+            width: self.width,
+            height: self.height,
             fps: self.estimator.fps,
             bitrate_kbps: self.estimator.bitrate_kbps,
             last_frame_age_ms,
@@ -396,6 +405,19 @@ fn fan_out(state: &mut CameraState, frame: &FanoutFrame) -> (usize, usize) {
         subscribers.remove(&id);
     }
     (delivered, dropped)
+}
+
+/// Keeps a camera's stream active independently of viewer count.
+#[derive(Debug)]
+pub struct PersistentIngestGuard {
+    camera: Arc<Mutex<CameraState>>,
+}
+
+impl Drop for PersistentIngestGuard {
+    fn drop(&mut self) {
+        let mut state = lock(&self.camera);
+        state.persistent_ingests = state.persistent_ingests.saturating_sub(1);
+    }
 }
 
 struct MediaHubInner {
@@ -510,7 +532,60 @@ impl MediaHub {
         start_response(camera_id, &state, stream_id)
     }
 
-    /// Stops the stream when no viewers remain (and `stream_id`, if given, matches).
+    /// Updates stream health while preserving active subscriptions through reconnects.
+    pub fn set_stream_state(
+        &self,
+        camera_id: &str,
+        profile: Option<StreamProfile>,
+        new_state: StreamState,
+    ) -> StreamTelemetry {
+        let camera = self.camera(camera_id);
+        let mut state = lock(&camera);
+        if let Some(profile) = profile {
+            state.active_profile = Some(profile);
+        }
+        state.state = new_state;
+        state.updated_at_ms = Some(crate::now_unix_ms());
+        if matches!(
+            new_state,
+            StreamState::Reconnecting | StreamState::Offline | StreamState::Idle
+        ) {
+            state.gop.clear();
+            state.estimator.reset();
+        }
+        if new_state == StreamState::Idle {
+            state.last_frame_at = None;
+            state.width = None;
+            state.height = None;
+        }
+        state.telemetry()
+    }
+
+    /// Updates the dimensions reported for the active video stream.
+    pub fn set_video_dimensions(
+        &self,
+        camera_id: &str,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> StreamTelemetry {
+        let camera = self.camera(camera_id);
+        let mut state = lock(&camera);
+        state.width = width;
+        state.height = height;
+        state.updated_at_ms = Some(crate::now_unix_ms());
+        state.telemetry()
+    }
+
+    /// Registers a persistent ingest until the returned guard is dropped.
+    pub fn acquire_persistent_ingest(&self, camera_id: &str) -> PersistentIngestGuard {
+        let camera = self.camera(camera_id);
+        let mut state = lock(&camera);
+        state.persistent_ingests = state.persistent_ingests.saturating_add(1);
+        drop(state);
+        PersistentIngestGuard { camera }
+    }
+
+    /// Stops an unowned and unwatched stream if the requested ID matches.
     pub fn stop_stream(&self, camera_id: &str, stream_id: Option<u32>) -> StreamStopResponse {
         let Some(camera) = self.existing_camera(camera_id) else {
             return StreamStopResponse {
@@ -522,7 +597,7 @@ impl MediaHub {
         let mut state = lock(&camera);
         let active_viewers = state.viewer_count();
         let mismatch = stream_id.is_some_and(|requested| state.stream_id != Some(requested));
-        if active_viewers > 0 || mismatch {
+        if active_viewers > 0 || mismatch || state.persistent_ingests > 0 {
             return StreamStopResponse {
                 camera_id: camera_id.to_string(),
                 stopped: false,
@@ -533,6 +608,8 @@ impl MediaHub {
         state.gop.clear();
         state.state = StreamState::Idle;
         state.last_frame_at = None;
+        state.width = None;
+        state.height = None;
         state.estimator.reset();
         StreamStopResponse {
             camera_id: camera_id.to_string(),
@@ -577,13 +654,18 @@ impl MediaHub {
         if flags.is_end_of_stream() {
             state.state = StreamState::Idle;
             state.last_frame_at = None;
+            state.width = None;
+            state.height = None;
         } else {
             state.state = StreamState::Live;
-            state.last_frame_at = Some(now);
             if codec.is_video() {
                 state.video_codec = Some(codec);
+                state.last_frame_at = Some(now);
             } else if codec.is_audio() {
                 state.audio_codec = Some(codec);
+                if state.video_codec.is_none() {
+                    state.last_frame_at = Some(now);
+                }
             }
         }
         state.estimator.record(&frame, now);
@@ -832,6 +914,141 @@ mod tests {
 
     fn pts(frames: &[FanoutFrame]) -> Vec<u64> {
         frames.iter().map(|f| f.header.pts_us).collect()
+    }
+
+    #[test]
+    fn frame_age_tracks_video_when_present_and_audio_otherwise() {
+        let hub = big_hub();
+        let audio_only = "audio-only";
+        let aac = |camera_id, pts| {
+            hub.publish_frame(camera_id, MediaCodec::Aac, FrameFlags::NONE, pts, &[0])
+                .unwrap();
+        };
+        key(&hub, 1, 64);
+        aac(audio_only, 1);
+        let pause = Duration::from_millis(15);
+        std::thread::sleep(pause);
+
+        aac(CAM, 2);
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!(telemetry.audio_codec, Some(MediaCodec::Aac));
+        assert!(telemetry.last_frame_age_ms.unwrap() >= pause.as_millis() as u64);
+
+        let before_refresh = Instant::now();
+        delta(&hub, 3, 64);
+        aac(audio_only, 2);
+        for camera_id in [CAM, audio_only] {
+            let telemetry = hub.telemetry(camera_id).unwrap();
+            let age_ms = telemetry.last_frame_age_ms.unwrap();
+            assert!(age_ms <= before_refresh.elapsed().as_millis() as u64);
+        }
+        assert_eq!(hub.telemetry(audio_only).unwrap().video_codec, None);
+    }
+
+    #[tokio::test]
+    async fn stream_health_changes_preserve_subscriber_and_clear_gop() {
+        let hub = big_hub();
+        let connecting =
+            hub.set_stream_state(CAM, Some(StreamProfile::Rtsp), StreamState::Connecting);
+        assert_eq!(connecting.state, StreamState::Connecting);
+        assert_eq!(connecting.active_profile, Some(StreamProfile::Rtsp));
+        assert_eq!(connecting.stream_id, None);
+        assert!(connecting.updated_at_ms.is_some());
+        let (start, mut subscriber) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        param(&hub, 1);
+        key(&hub, 2, 64);
+        assert_eq!(pts(&take(&mut subscriber, 2).await), [1, 2]);
+        assert_eq!(hub.camera_metrics(CAM).gop_len, 1);
+        hub.set_video_dimensions(CAM, Some(1920), Some(1080));
+
+        for state in [StreamState::Reconnecting, StreamState::Offline] {
+            let telemetry = hub.set_stream_state(CAM, None, state);
+            assert_eq!(telemetry.state, state);
+            assert_eq!(telemetry.stream_id, Some(start.stream_id));
+            assert_eq!(telemetry.active_profile, Some(StreamProfile::Rtsp));
+            assert_eq!(telemetry.viewer_count, 1);
+            assert!(telemetry.last_frame_age_ms.is_some());
+            assert_eq!(
+                (telemetry.width, telemetry.height),
+                (Some(1920), Some(1080))
+            );
+            assert_eq!((telemetry.fps, telemetry.bitrate_kbps), (None, None));
+            let metrics = hub.camera_metrics(CAM);
+            assert_eq!((metrics.param_set_len, metrics.gop_len), (0, 0));
+        }
+
+        let (late_start, mut late) = hub.subscribe(CAM, StreamProfile::Rtsp, false);
+        assert_eq!(late_start.stream_id, start.stream_id);
+        assert_idle(&mut late).await;
+        let flags = FrameFlags::DISCONTINUITY | FrameFlags::PARAM_SET;
+        hub.publish_frame(
+            CAM,
+            MediaCodec::H264,
+            flags,
+            3,
+            &mock::synthetic_h264_param_set(),
+        )
+        .unwrap();
+        key(&hub, 4, 64);
+        for sub in [&mut subscriber, &mut late] {
+            let resumed = take(sub, 2).await;
+            assert_eq!(pts(&resumed), [3, 4]);
+            assert_eq!(resumed[0].header.flags, flags);
+        }
+        assert_eq!(hub.telemetry(CAM).unwrap().state, StreamState::Live);
+
+        let idle = hub.set_stream_state(CAM, None, StreamState::Idle);
+        assert_eq!(idle.state, StreamState::Idle);
+        assert_eq!(idle.last_frame_age_ms, None);
+        assert_eq!((idle.width, idle.height), (None, None));
+        assert_eq!(hub.camera_metrics(CAM).gop_len, 0);
+    }
+
+    #[test]
+    fn persistent_ingest_prevents_stream_stop_without_viewers() {
+        let hub = big_hub();
+        let ingest = hub.acquire_persistent_ingest(CAM);
+        let stream = hub.ensure_stream(CAM, StreamProfile::Rtsp, false);
+        key(&hub, 1, 64);
+
+        let stop = hub.stop_stream(CAM, Some(stream.stream_id));
+        assert!(!stop.stopped);
+        assert_eq!(stop.active_viewers, 0);
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!(telemetry.stream_id, Some(stream.stream_id));
+        assert_eq!(telemetry.state, StreamState::Live);
+        assert_eq!(hub.camera_metrics(CAM).gop_len, 1);
+
+        drop(ingest);
+        assert!(hub.stop_stream(CAM, Some(stream.stream_id)).stopped);
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!(telemetry.stream_id, None);
+        assert_eq!(telemetry.state, StreamState::Idle);
+    }
+
+    #[test]
+    fn stream_dimensions_are_reported_and_cleared_on_stop_or_eos() {
+        let hub = big_hub();
+        let stream = hub.ensure_stream(CAM, StreamProfile::Rtsp, false);
+        let dimensions = hub.set_video_dimensions(CAM, Some(1280), None);
+        assert_eq!((dimensions.width, dimensions.height), (Some(1280), None));
+        assert!(dimensions.updated_at_ms.is_some());
+        let dimensions = hub.set_video_dimensions(CAM, Some(1280), Some(720));
+        assert_eq!(
+            (dimensions.width, dimensions.height),
+            (Some(1280), Some(720))
+        );
+        assert!(hub.stop_stream(CAM, Some(stream.stream_id)).stopped);
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!((telemetry.width, telemetry.height), (None, None));
+
+        hub.set_video_dimensions(CAM, Some(640), Some(480));
+        key(&hub, 1, 64);
+        hub.publish_frame(CAM, MediaCodec::H264, FrameFlags::END_OF_STREAM, 2, &[])
+            .unwrap();
+        let telemetry = hub.telemetry(CAM).unwrap();
+        assert_eq!(telemetry.state, StreamState::Idle);
+        assert_eq!((telemetry.width, telemetry.height), (None, None));
     }
 
     #[tokio::test]

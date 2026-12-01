@@ -12,6 +12,7 @@ use watchwall_protocol::{ApiError, ApiErrorCode, HealthResponse};
 
 use crate::auth::AuthConfig;
 use crate::error::HubError;
+use crate::rtsp::RtspIngestManager;
 use crate::state::AppState;
 
 pub mod api;
@@ -20,6 +21,7 @@ pub mod config;
 pub mod error;
 pub mod media;
 pub mod mock;
+pub mod rtsp;
 pub mod state;
 pub mod store;
 pub mod ws;
@@ -73,6 +75,7 @@ pub struct RunningHub {
     pub addr: SocketAddr,
     /// Shared hub application state.
     pub state: Arc<AppState>,
+    rtsp_manager: Option<RtspIngestManager>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<JoinHandle<Result<(), HubError>>>,
 }
@@ -80,6 +83,9 @@ pub struct RunningHub {
 impl RunningHub {
     /// Trigger graceful shutdown and wait for the server task to finish.
     pub async fn shutdown(mut self) -> Result<(), HubError> {
+        if let Some(manager) = self.rtsp_manager.take() {
+            manager.shutdown().await;
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -94,6 +100,9 @@ impl RunningHub {
 
 impl Drop for RunningHub {
     fn drop(&mut self) {
+        if let Some(manager) = self.rtsp_manager.take() {
+            manager.cancel_all();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -107,12 +116,31 @@ pub async fn spawn_hub(state: Arc<AppState>) -> Result<RunningHub, HubError> {
         .validate()
         .map_err(|err| HubError::InvalidRequest(err.to_string()))?;
 
-    let listener = TcpListener::bind(state.config.bind_addr)
+    let rtsp_manager = if state.config.rtsp_cameras.is_empty() {
+        None
+    } else {
+        Some(RtspIngestManager::spawn_configured(Arc::clone(&state)).await?)
+    };
+
+    let bind_addr = state.config.bind_addr;
+    let bound = TcpListener::bind(bind_addr)
         .await
-        .map_err(|err| HubError::Internal(format!("bind {}: {err}", state.config.bind_addr)))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|err| HubError::Internal(format!("read local_addr: {err}")))?;
+        .map_err(|err| HubError::Internal(format!("bind {bind_addr}: {err}")))
+        .and_then(|listener| {
+            let addr = listener
+                .local_addr()
+                .map_err(|err| HubError::Internal(format!("read local_addr: {err}")))?;
+            Ok((listener, addr))
+        });
+    let (listener, addr) = match bound {
+        Ok(bound) => bound,
+        Err(err) => {
+            if let Some(manager) = rtsp_manager {
+                manager.shutdown().await;
+            }
+            return Err(err);
+        }
+    };
 
     let app = build_router(Arc::clone(&state));
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -129,6 +157,7 @@ pub async fn spawn_hub(state: Arc<AppState>) -> Result<RunningHub, HubError> {
     Ok(RunningHub {
         addr,
         state,
+        rtsp_manager,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
     })
