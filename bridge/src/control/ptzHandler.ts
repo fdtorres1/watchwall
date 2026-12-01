@@ -9,6 +9,7 @@ export interface PtzHandlerOptions {
   registry: CameraRegistry;
   getCamera: (cameraId: string) => BridgeCameraDescriptor | undefined;
   logger: Logger;
+  defaultStepDurationMs?: number;
   maxStepDurationMs?: number;
 }
 
@@ -69,8 +70,10 @@ export class PtzHandler {
   }
 
   private async step(cameraId: string, serial: string, command: Extract<PtzCommand, { action: "step" }>): Promise<void> {
-    const { adapter, maxStepDurationMs = 10_000 } = this.options;
+    const { adapter, defaultStepDurationMs = 500, maxStepDurationMs = 10_000 } = this.options;
     const { duration_ms: durationMs, speed } = command;
+    const requestedDurationMs = durationMs !== undefined && durationMs > 0 ? durationMs : defaultStepDurationMs;
+    const boundedDurationMs = Math.max(1, Math.min(requestedDurationMs, maxStepDurationMs));
     const steps: CameraSteps = this.steps.get(cameraId) ?? { serial, starting: new Set() };
     const previousStep = steps.active;
     const starting = adapter.panAndTilt(serial, command.direction, { durationMs, speed });
@@ -80,7 +83,6 @@ export class PtzHandler {
       await starting;
       if (this.steps.get(cameraId) !== steps || (steps.active && steps.active !== previousStep)) return;
       if (previousStep) this.clearStep(cameraId, steps, previousStep);
-      if (durationMs === undefined || durationMs <= 0) return;
 
       const step: Step = {};
       steps.active = step;
@@ -88,7 +90,7 @@ export class PtzHandler {
         step.stopping = this.stopStep(cameraId, serial);
         await step.stopping;
         this.clearStep(cameraId, steps, step);
-      }, Math.min(durationMs, maxStepDurationMs));
+      }, boundedDurationMs);
     } finally {
       steps.starting.delete(starting);
       this.removeIdleSteps(cameraId, steps);

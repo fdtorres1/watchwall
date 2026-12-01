@@ -17,7 +17,7 @@ const parameters = Buffer.from([0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce]);
 const keyframe = Buffer.from([0, 0, 1, 0x65, 0x88]);
 const aac = Buffer.from([0xff, 0xf1, 0x50]);
 
-function fixture(maxStepDurationMs = 10) {
+function fixture(maxStepDurationMs = 10, defaultStepDurationMs?: number) {
   const events = new EventEmitter();
   const calls: unknown[][] = [];
   const logger = createLogger({ write: () => {} });
@@ -82,7 +82,7 @@ function fixture(maxStepDurationMs = 10) {
       events.emit("stopped");
     },
   });
-  const ptz = new PtzHandler({ ...options, maxStepDurationMs });
+  const ptz = new PtzHandler({ ...options, defaultStepDurationMs, maxStepDurationMs });
   return {
     events, calls, batteryId, wiredId, video, audio, p2p, ptz, frames, stopped, adapter,
     disableWake: () => { wake = false; },
@@ -390,4 +390,28 @@ test("PTZ stopAll waits for a stop already sent by the safety timer", { timeout:
   }
   await stopping;
   assert.deepEqual(calls.filter(([action]) => action === "halt"), [["halt", syntheticWired]]);
+});
+
+test("PTZ step omitting duration_ms auto-stops after bounded default duration", { timeout: 2_000 }, async (t) => {
+  const { events, calls, wiredId, ptz } = fixture(500, 15);
+  t.after(() => ptz.dispose());
+  const halt = once(events, "halt");
+  await ptz.execute(wiredId, { action: "step", direction: "right" });
+  await halt;
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "right", { durationMs: undefined, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});
+
+test("PTZ step omitting duration_ms is stopped by stopAll before timeout", async (t) => {
+  const { calls, wiredId, ptz } = fixture(5000, 5000);
+  t.after(() => ptz.dispose());
+  await ptz.execute(wiredId, { action: "step", direction: "down" });
+  await ptz.stopAll();
+  await delay(25);
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "down", { durationMs: undefined, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
 });
