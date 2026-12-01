@@ -42,8 +42,11 @@ export class PtzHandler {
     }
 
     const generation = this.stopGeneration;
+    return await this.enqueue(cameraId, () => this.executeSerialized(cameraId, serial, command, generation));
+  }
+
+  private enqueue<T>(cameraId: string, run: () => Promise<T>): Promise<T> {
     const previous = this.queues.get(cameraId);
-    const run = () => this.executeSerialized(cameraId, serial, command, generation);
     const task = previous ? previous.then(run, run) : run();
     const settled = task.then(() => undefined, () => undefined).finally(() => {
       if (this.queues.get(cameraId) === settled) {
@@ -51,7 +54,7 @@ export class PtzHandler {
       }
     });
     this.queues.set(cameraId, settled);
-    return await task;
+    return task;
   }
 
   private async executeSerialized(
@@ -110,10 +113,18 @@ export class PtzHandler {
 
       const step: Step = {};
       steps.active = step;
-      step.timer = setTimeout(async () => {
-        step.stopping = this.stopStep(cameraId, serial);
-        await step.stopping;
-        this.clearStep(cameraId, steps, step);
+      step.timer = setTimeout(() => {
+        if (this.disposed || this.steps.get(cameraId) !== steps || steps.active !== step) {
+          return;
+        }
+        void this.enqueue(cameraId, async () => {
+          if (this.disposed || this.steps.get(cameraId) !== steps || steps.active !== step) {
+            return;
+          }
+          step.stopping = this.stopStep(cameraId, serial);
+          await step.stopping;
+          this.clearStep(cameraId, steps, step);
+        });
       }, boundedDurationMs);
     } finally {
       steps.starting.delete(starting);

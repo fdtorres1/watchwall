@@ -490,3 +490,76 @@ test("PTZ stopAll cancels queued steps before they start after an in-flight move
     ["halt", syntheticWired],
   ]);
 });
+
+test("PTZ safety timer does not stop a replacement step awaiting async setup", { timeout: 2_000 }, async (t) => {
+  const { adapter, calls, wiredId, ptz } = fixture(5000, 5000);
+  t.after(() => ptz.dispose());
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 15 });
+
+  let releaseReplacement!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseReplacement = resolve; });
+  const panAndTilt = adapter.panAndTilt;
+  adapter.panAndTilt = async (...args) => {
+    await gate;
+    await panAndTilt(...args);
+  };
+
+  const replacement = ptz.execute(wiredId, { action: "step", direction: "right", duration_ms: 5000 });
+  await delay(30);
+  releaseReplacement();
+  await replacement;
+  await delay(30);
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 15, speed: undefined }],
+    ["pan", syntheticWired, "right", { durationMs: 5000, speed: undefined }],
+  ]);
+});
+
+test("PTZ replacement step waits for an in-flight safety-timer stop before starting", { timeout: 2_000 }, async (t) => {
+  const { adapter, events, calls, wiredId, ptz } = fixture(5000, 5000);
+  t.after(() => ptz.dispose());
+  let releaseStop!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseStop = resolve; });
+  const stopPanTilt = adapter.stopPanTilt;
+  adapter.stopPanTilt = async (serial) => {
+    events.emit("halt-started");
+    await gate;
+    await stopPanTilt(serial);
+  };
+
+  const stopStarted = once(events, "halt-started");
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 10 });
+  await stopStarted;
+
+  const replacement = ptz.execute(wiredId, { action: "step", direction: "right", duration_ms: 5000 });
+  await nextTurn();
+  assert.deepEqual(calls, [["pan", syntheticWired, "left", { durationMs: 10, speed: undefined }]]);
+
+  releaseStop();
+  await replacement;
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 10, speed: undefined }],
+    ["halt", syntheticWired],
+    ["pan", syntheticWired, "right", { durationMs: 5000, speed: undefined }],
+  ]);
+});
+
+test("PTZ safety timer still stops original step if a slow replacement rejects after timer fires", { timeout: 2_000 }, async (t) => {
+  const { adapter, events, calls, wiredId, ptz } = fixture(5000, 5000);
+  t.after(() => ptz.dispose());
+  let rejectPreset!: (error: Error) => void;
+  const gate = new Promise<void>((_, reject) => { rejectPreset = reject; });
+  adapter.goToPreset = () => gate;
+
+  await ptz.execute(wiredId, { action: "step", direction: "left", duration_ms: 15 });
+  const preset = ptz.execute(wiredId, { action: "preset", preset_id: "5" });
+  await delay(30);
+  const halt = once(events, "halt");
+  rejectPreset(new Error("Invalid preset id"));
+  await assert.rejects(preset, withCode("upstream_error"));
+  await halt;
+  assert.deepEqual(calls, [
+    ["pan", syntheticWired, "left", { durationMs: 15, speed: undefined }],
+    ["halt", syntheticWired],
+  ]);
+});

@@ -254,6 +254,52 @@ describe("EventMapper events", () => {
     assert.equal(pushes.length, 2);
     assert.equal(pushes[0]?.thumbnail_base64, undefined);
     assert.ok(pushes[1]?.thumbnail_base64);
+    assert.equal(pushes[1]?.event.id, pushes[0]?.event.id);
+  });
+
+  it("preserves event identity and metadata on thumbnail enrichment without re-triggering motion", async () => {
+    const { mapper, adapter, pushes, motion, clock } = setup({ dedupWindowMs: 2000 });
+    await mapper.syncDevices();
+
+    adapter.emitDeviceEvent(
+      event(SOLAR_SERIAL, "person", {
+        label: "Courier",
+        confidence: 0.91,
+        recordingId: "rec-1",
+        occurredAtMs: 1_700_000_000_500,
+      }),
+    );
+    clock.ms += 700;
+    adapter.emitDeviceEvent(
+      event(SOLAR_SERIAL, "person", {
+        occurredAtMs: 1_700_000_001_200,
+        thumbnail: MOCK_JPEG_BYTES,
+      }),
+    );
+    adapter.emitDeviceEvent(
+      event(SOLAR_SERIAL, "person", {
+        occurredAtMs: 1_700_000_001_500,
+        thumbnail: MOCK_JPEG_BYTES,
+      }),
+    );
+    adapter.emitDeviceEvent(event(SOLAR_SERIAL, "person", { occurredAtMs: 1_700_000_001_600 }));
+
+    assert.equal(pushes.length, 2);
+    assert.equal(motion.length, 1);
+    const [initial, enriched] = pushes;
+    assert.ok(initial && enriched);
+    assert.equal(enriched.event.id, initial.event.id);
+    assert.equal(enriched.event.occurred_at_ms, 1_700_000_000_500);
+    assert.equal(enriched.event.label, "Courier");
+    assert.equal(enriched.event.confidence, 0.91);
+    assert.equal(enriched.event.recording_id, "rec-1");
+    assert.equal(enriched.thumbnail_base64, Buffer.from(MOCK_JPEG_BYTES).toString("base64"));
+
+    clock.ms += 1301;
+    adapter.emitDeviceEvent(event(SOLAR_SERIAL, "person", { occurredAtMs: 1_700_000_003_000 }));
+    assert.equal(pushes.length, 3);
+    assert.equal(motion.length, 2);
+    assert.notEqual(pushes[2]?.event.id, initial.event.id);
   });
 
   it("triggers onMotionDetected only for battery_solar cameras and motion-like kinds", async () => {

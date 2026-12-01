@@ -120,6 +120,7 @@ function cloneDescriptor(descriptor: BridgeCameraDescriptor): BridgeCameraDescri
 interface DedupEntry {
   atMs: number;
   hadThumbnail: boolean;
+  record: EventRecord;
 }
 
 /**
@@ -310,29 +311,39 @@ export class EventMapper {
     this.pruneDedup(nowMs);
     const key = `${cameraId}\u0000${kind}`;
     const previous = this.dedup.get(key);
+    let upgradeFrom: EventRecord | undefined;
     if (previous !== undefined && nowMs - previous.atMs < this.dedupWindowMs) {
       if (hasThumbnail && !previous.hadThumbnail) {
         // Upgrade: let the richer duplicate through once, without extending the window.
         previous.hadThumbnail = true;
+        upgradeFrom = previous.record;
       } else {
         return;
       }
-    } else {
-      this.dedup.set(key, { atMs: nowMs, hadThumbnail: hasThumbnail });
     }
 
-    const occurredAtMs = Number.isFinite(event.occurredAtMs) ? Math.max(0, Math.trunc(event.occurredAtMs)) : nowMs;
+    const occurredAtMs = upgradeFrom !== undefined
+      ? upgradeFrom.occurred_at_ms
+      : (Number.isFinite(event.occurredAtMs) ? Math.max(0, Math.trunc(event.occurredAtMs)) : nowMs);
+    const label = event.label ?? upgradeFrom?.label;
+    const confidence = event.confidence ?? upgradeFrom?.confidence;
+    const recordingId = event.recordingId ?? upgradeFrom?.recording_id;
     const record: EventRecord = {
-      id: `evt-${randomUUID()}`,
+      id: upgradeFrom !== undefined ? upgradeFrom.id : `evt-${randomUUID()}`,
       camera_id: cameraId,
       kind,
       occurred_at_ms: occurredAtMs,
-      ...(event.label !== undefined ? { label: event.label } : {}),
-      ...(event.confidence !== undefined ? { confidence: event.confidence } : {}),
-      ...(event.recordingId !== undefined ? { recording_id: event.recordingId } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+      ...(recordingId !== undefined ? { recording_id: recordingId } : {}),
       acknowledged: false,
     };
-    const payload: PushEventPayload = { event: record };
+    if (previous !== undefined && upgradeFrom !== undefined) {
+      previous.record = record;
+    } else {
+      this.dedup.set(key, { atMs: nowMs, hadThumbnail: hasThumbnail, record });
+    }
+    const payload: PushEventPayload = { event: { ...record } };
     if (hasThumbnail && event.thumbnail !== undefined) {
       payload.thumbnail_base64 = Buffer.from(event.thumbnail).toString("base64");
       payload.thumbnail_mime_type = event.thumbnailMimeType ?? "image/jpeg";
@@ -341,7 +352,7 @@ export class EventMapper {
     this.safely(() => this.onPushEvent?.(payload));
 
     const camera = this.cameras.get(cameraId);
-    if (camera !== undefined && camera.power_mode === "battery_solar" && MOTION_KINDS.has(kind)) {
+    if (upgradeFrom === undefined && camera !== undefined && camera.power_mode === "battery_solar" && MOTION_KINDS.has(kind)) {
       const snapshot = cloneDescriptor(camera);
       this.safely(() => this.onMotionDetected?.(cameraId, snapshot));
     }
