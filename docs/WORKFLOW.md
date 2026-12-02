@@ -67,7 +67,7 @@ For Swift/Xcode builds once `apps/macos` exists:
    gh pr create --fill
    ```
 4. Link the PR (`link_pull_request`).
-5. Address any review comments via a targeted worker fix, verify CI is green, and merge cleanly.
+5. Address any review comments via a targeted worker fix, verify CI is green, and merge with a **merge commit** (`method: "merge"` / `gh pr merge --merge`) by default so individual commits and PR merge boundaries remain intact on `main` (unless the owner explicitly requests squash or rebase).
 
 ---
 
