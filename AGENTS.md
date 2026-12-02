@@ -43,6 +43,7 @@ Before doing non-trivial work, read:
      ./scripts/ssd-run cargo test --workspace
      ```
    - Include `Closes #<N>` in the PR description so merging automatically closes the GitHub Issue.
+   - **Default merge method: merge commit (`--merge`).** Merge PRs with a merge commit by default to preserve full commit history and PR boundaries on `main`; do not squash-merge unless explicitly requested by the owner.
 3. **Document with every meaningful change.**
    - Update `docs/ACTIVE_CONTEXT.md` (current status + next step) and append a concise entry to `docs/WORKLOG.md` in the same PR.
    - Record durable architecture choices in `docs/DECISIONS.md` and milestone shifts in `docs/ROADMAP.md`.
