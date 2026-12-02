@@ -103,7 +103,12 @@ public final class SystemAlertNotificationCenter: NSObject, AlertNotificationDel
 
     public func authorizationStatus() async -> NotificationAuthorizationStatus {
         guard let center else { return .unavailableUnbundled }
-        switch await center.notificationSettings().authorizationStatus {
+        let status: UNAuthorizationStatus = await withCheckedContinuation { continuation in
+            center.getNotificationSettings { settings in
+                continuation.resume(returning: settings.authorizationStatus)
+            }
+        }
+        switch status {
         case .notDetermined: return .notDetermined
         case .denied: return .denied
         case .authorized: return .authorized
@@ -114,7 +119,11 @@ public final class SystemAlertNotificationCenter: NSObject, AlertNotificationDel
 
     public func requestAuthorization() async -> NotificationAuthorizationStatus {
         guard let center else { return .unavailableUnbundled }
-        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+        _ = await withCheckedContinuation { continuation in
+            center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                continuation.resume(returning: granted)
+            }
+        }
         return await authorizationStatus()
     }
 
@@ -143,7 +152,16 @@ public final class SystemAlertNotificationCenter: NSObject, AlertNotificationDel
         if let data = request.attachmentData, let attachment = Self.makeAttachment(data) {
             content.attachments = [attachment]
         }
-        try await center.add(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
+        let notificationRequest = UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            center.add(notificationRequest) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     public nonisolated func userNotificationCenter(
