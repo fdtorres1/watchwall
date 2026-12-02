@@ -1,0 +1,12 @@
+[
+  {
+    "id": "cam-wired-demo",
+    "name": "Demo wired camera",
+    "model": "Example Model",
+    "rtsp_url": "rtsp://user:pass@192.0.2.10:554/live0",
+    "transport": "tcp",
+    "include_audio": true,
+    "enabled": true,
+    "extra_capabilities": ["ptz", "p2p", "sd_playback"]
+  }
+]

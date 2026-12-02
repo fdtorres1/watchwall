@@ -5,6 +5,18 @@ import WatchWallClient
 import WatchWallProtocol
 import WatchWallVideo
 
+public struct CameraStatusOverview: Sendable, Equatable {
+    public let totalCount: Int
+    public let liveCount: Int
+    public let sleepingCount: Int
+    public let wakingCount: Int
+    public let offlineCount: Int
+    public let idleCount: Int
+    public let requiresAuthAttention: Bool
+    public let mode: WatchWallAppModel.Mode
+    public let connectionState: ConnectionState
+}
+
 /// Drives the whole app: a synthetic mock preview (default) and the live hub connection.
 ///
 /// Bearer tokens only ever travel between the secure text field, the Keychain, and the hub client.
@@ -12,7 +24,7 @@ import WatchWallVideo
 @MainActor
 @Observable
 public final class WatchWallAppModel {
-    public enum Mode: String, CaseIterable, Identifiable {
+    public enum Mode: String, CaseIterable, Identifiable, Sendable {
         case mockPreview
         case liveHub
 
@@ -51,7 +63,7 @@ public final class WatchWallAppModel {
     }
 
     public enum SettingsTab: String, CaseIterable, Identifiable {
-        case hub, eufyAuth, preferences
+        case hub, eufyAuth, preferences, companion
         public var id: String { rawValue }
     }
 
@@ -103,7 +115,13 @@ public final class WatchWallAppModel {
     public private(set) var slotsByCameraId: [CameraId: CameraStreamSlot] = [:]
     public let thumbnailCache = ThumbnailCache()
     public var preferences: WallPreferences {
-        didSet { preferencesStore.save(preferences) }
+        didSet {
+            preferencesStore.save(preferences)
+            if managesGlobalHotkey,
+               oldValue.globalHotkeyEnabled != preferences.globalHotkeyEnabled || oldValue.globalHotkey != preferences.globalHotkey {
+                applyGlobalHotkeyPreference()
+            }
+        }
     }
     public var workspaceSection: WorkspaceSection = .wall {
         didSet {
@@ -114,6 +132,18 @@ public final class WatchWallAppModel {
     public private(set) var wallPageIndex = 0
     public var settingsTab: SettingsTab = .hub
     public var highlightedPtzDirection: PtzDirection?
+    public private(set) var pipCameraId: CameraId?
+    public var isPiPVisible: Bool { pipCameraId != nil }
+    public private(set) var quickPeekCameraId: CameraId?
+    public var isQuickPeekPresented = false {
+        didSet {
+            if oldValue, !isQuickPeekPresented { syncCompanionSubscriptions() }
+        }
+    }
+    public private(set) var notificationAuthorizationStatus: NotificationAuthorizationStatus = .notDetermined
+    public var globalHotkeyStatusMessage: String?
+    public var isGlobalHotkeyRegistered = false
+    @ObservationIgnored public var openMainWindowHandler: (() -> Void)?
 
     public var eventFilterCameraId: CameraId?
     public var eventFilterKind: EventKind?
@@ -189,6 +219,11 @@ public final class WatchWallAppModel {
     @ObservationIgnored private let tokenStore: any TokenStore
     @ObservationIgnored private let settingsStore: HubEndpointSettingsStore
     @ObservationIgnored private let preferencesStore: WallPreferencesStore
+    @ObservationIgnored private let notificationDeliverer: any AlertNotificationDelivering
+    @ObservationIgnored private let notificationCoordinator: AlertNotificationCoordinator
+    @ObservationIgnored private var notificationAuthorizationTask: Task<Void, Never>?
+    @ObservationIgnored private let globalHotkeyManager: GlobalHotkeyManager
+    @ObservationIgnored private var managesGlobalHotkey = false
     @ObservationIgnored private let autoStartWallOnConnect: Bool
     @ObservationIgnored private let exclusiveSingleSelection: Bool
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
@@ -272,6 +307,9 @@ public final class WatchWallAppModel {
         preferencesStore: WallPreferencesStore = WallPreferencesStore(),
         autoStartWallOnConnect: Bool = true,
         exclusiveSingleSelection: Bool = false,
+        notificationDeliverer: any AlertNotificationDelivering = SystemAlertNotificationCenter(),
+        now: @escaping @Sendable () -> Date = Date.init,
+        globalHotkeyManager: GlobalHotkeyManager = GlobalHotkeyManager(),
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         transportFactory: @escaping (Bool) -> any WebSocketTransport = {
             URLSessionWebSocketTransport(allowInsecureRemoteTransport: $0)
@@ -281,6 +319,7 @@ public final class WatchWallAppModel {
             tokenStore: tokenStore, settingsStore: settingsStore, preferencesStore: preferencesStore,
             autoStartWallOnConnect: autoStartWallOnConnect, exclusiveSingleSelection: exclusiveSingleSelection,
             sleep: sleep, sdVideoController: VideoLayerController(timingMode: .timedPresentation, timedCompletionSleep: sleep),
+            notificationDeliverer: notificationDeliverer, now: now, globalHotkeyManager: globalHotkeyManager,
             transportFactory: transportFactory
         )
     }
@@ -293,11 +332,17 @@ public final class WatchWallAppModel {
         exclusiveSingleSelection: Bool,
         sleep: @escaping @Sendable (Duration) async throws -> Void,
         sdVideoController: VideoLayerController,
+        notificationDeliverer: any AlertNotificationDelivering = SystemAlertNotificationCenter(),
+        now: @escaping @Sendable () -> Date = Date.init,
+        globalHotkeyManager: GlobalHotkeyManager = GlobalHotkeyManager(),
         transportFactory: @escaping (Bool) -> any WebSocketTransport
     ) {
         self.tokenStore = tokenStore
         self.settingsStore = settingsStore
         self.preferencesStore = preferencesStore
+        self.notificationDeliverer = notificationDeliverer
+        self.notificationCoordinator = AlertNotificationCoordinator(deliverer: notificationDeliverer, now: now)
+        self.globalHotkeyManager = globalHotkeyManager
         self.preferences = preferencesStore.load()
         self.autoStartWallOnConnect = autoStartWallOnConnect
         self.exclusiveSingleSelection = exclusiveSingleSelection
@@ -318,6 +363,12 @@ public final class WatchWallAppModel {
         sdVideoController.onTimedPlaybackFailed = { [weak self] message in
             self?.failTimedPlaybackIfActive(message)
         }
+        notificationDeliverer.onAction = { [weak self] payload in self?.handleNotificationAction(payload) }
+        notificationDeliverer.registerCategories()
+        refreshNotificationAuthorizationStatus()
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            applyGlobalHotkeyPreference()
+        }
         refreshStoredTokenState()
     }
 
@@ -335,11 +386,15 @@ public final class WatchWallAppModel {
         preferencesStore: WallPreferencesStore = WallPreferencesStore(),
         autoStartWallOnConnect: Bool = true,
         exclusiveSingleSelection: Bool = false,
+        notificationDeliverer: any AlertNotificationDelivering = SystemAlertNotificationCenter(),
+        now: @escaping @Sendable () -> Date = Date.init,
+        globalHotkeyManager: GlobalHotkeyManager = GlobalHotkeyManager(),
         transportFactory: @escaping (Bool) -> any WebSocketTransport
     ) {
         self.init(
             tokenStore: tokenStore, settingsStore: settingsStore, preferencesStore: preferencesStore,
             autoStartWallOnConnect: autoStartWallOnConnect, exclusiveSingleSelection: exclusiveSingleSelection,
+            notificationDeliverer: notificationDeliverer, now: now, globalHotkeyManager: globalHotkeyManager,
             sleep: { try await Task.sleep(for: $0) }, transportFactory: transportFactory
         )
     }
@@ -374,6 +429,27 @@ public final class WatchWallAppModel {
     public var wallPageCount: Int { max(1, (wallCameras.count + 3) / 4) }
     public var visibleWallCameras: [CameraInfo] {
         Array(wallCameras.dropFirst(wallPageIndex * 4).prefix(4))
+    }
+
+    public var cameraStatusOverview: CameraStatusOverview {
+        let enabledCameras = wallCameras
+        var live = 0, sleeping = 0, waking = 0, offline = 0, idle = 0
+        for camera in enabledCameras {
+            switch streamState(for: camera) {
+            case .live: live += 1
+            case .waking, .connecting, .reconnecting: waking += 1
+            case .offline: offline += 1
+            case .idle:
+                if mode == .liveHub, camera.stream.state == .offline { offline += 1 }
+                else if camera.isBatterySolar { sleeping += 1 }
+                else { idle += 1 }
+            }
+        }
+        return CameraStatusOverview(
+            totalCount: enabledCameras.count, liveCount: live, sleepingCount: sleeping, wakingCount: waking,
+            offlineCount: offline, idleCount: idle, requiresAuthAttention: requiresAuthAttention,
+            mode: mode, connectionState: connectionState
+        )
     }
 
     var selectedCamera: CameraInfo? {
@@ -538,14 +614,100 @@ public final class WatchWallAppModel {
     }
 
     private func syncWallSubscriptions(manager: HubConnectionManager) {
-        let visible = visibleWallCameras.filter { $0.powerMode == .wired }
-        let visibleIds = Set(visible.map(\.id))
-        for camera in cameras where camera.powerMode == .wired && !visibleIds.contains(camera.id) {
+        var requiredWiredCameraIds = Set(visibleWallCameras.filter { $0.powerMode == .wired }.map(\.id))
+        if let pip = enabledCamera(pipCameraId), pip.powerMode == .wired { requiredWiredCameraIds.insert(pip.id) }
+        if isQuickPeekPresented, let peek = enabledCamera(quickPeekCameraId), peek.powerMode == .wired {
+            requiredWiredCameraIds.insert(peek.id)
+        }
+        let wired = cameras.filter { $0.powerMode == .wired }
+        for camera in wired where !requiredWiredCameraIds.contains(camera.id) {
             stopLiveCamera(camera.id, manager: manager)
         }
-        for camera in visible {
+        for camera in wired where requiredWiredCameraIds.contains(camera.id) {
             subscribeCamera(camera.id, profile: slot(for: camera.id).desiredProfile, manager: manager)
         }
+    }
+
+    // MARK: Companion surfaces
+
+    public func openPiP(_ cameraId: CameraId) {
+        guard let camera = enabledCamera(cameraId) else { return }
+        pipCameraId = cameraId
+        ensureCompanionStream(for: camera)
+    }
+
+    public func closePiP() {
+        guard pipCameraId != nil else { return }
+        pipCameraId = nil
+        syncCompanionSubscriptions()
+    }
+
+    public func togglePiP(cameraId: CameraId? = nil) {
+        if let pipCameraId, cameraId == nil || cameraId == pipCameraId {
+            closePiP()
+        } else if let target = cameraId ?? enabledCamera(presentationCameraId)?.id ?? wallCameras.first?.id {
+            openPiP(target)
+        }
+    }
+
+    public func openQuickPeek(_ cameraId: CameraId? = nil) {
+        let target = cameraId ?? quickPeekCameraId ?? enabledCamera(presentationCameraId)?.id ?? wallCameras.first?.id
+        let camera = enabledCamera(target)
+        quickPeekCameraId = camera?.id
+        isQuickPeekPresented = true
+        if let camera {
+            ensureCompanionStream(for: camera)
+        } else {
+            syncCompanionSubscriptions()
+        }
+    }
+
+    public func endQuickPeek() {
+        isQuickPeekPresented = false
+    }
+
+    public func peekCameraLive(_ cameraId: CameraId) {
+        guard let camera = enabledCamera(cameraId) else { return }
+        openQuickPeek(cameraId)
+        if camera.isBatterySolar, slotsByCameraId[cameraId]?.isBatteryAwake != true {
+            wakeBatteryCamera(cameraId, reason: .manualClick)
+        }
+    }
+
+    private func enabledCamera(_ cameraId: CameraId?) -> CameraInfo? {
+        guard let cameraId else { return nil }
+        return cameras.first { $0.id == cameraId && $0.enabled }
+    }
+
+    private func ensureCompanionStream(for camera: CameraInfo) {
+        if mode == .mockPreview, camera.powerMode == .wired, mockStreams[camera.id] == nil {
+            startMockStream(for: camera)
+        }
+        syncCompanionSubscriptions()
+    }
+
+    private func syncCompanionSubscriptions() {
+        if let manager, isAutoWallSession, mediaTask != nil {
+            syncWallSubscriptions(manager: manager)
+        }
+    }
+
+    private func reconcileCompanionCameras() {
+        if let pipCameraId, enabledCamera(pipCameraId) == nil { self.pipCameraId = nil }
+        if let quickPeekCameraId, enabledCamera(quickPeekCameraId) == nil {
+            self.quickPeekCameraId = nil
+            endQuickPeek()
+        }
+    }
+
+    public func applyGlobalHotkeyPreference() {
+        managesGlobalHotkey = true
+        globalHotkeyManager.apply(enabled: preferences.globalHotkeyEnabled, shortcut: preferences.globalHotkey) { [weak self] in
+            guard let self else { return }
+            if self.isQuickPeekPresented { self.endQuickPeek() } else { self.openQuickPeek() }
+        }
+        isGlobalHotkeyRegistered = globalHotkeyManager.isRegistered
+        globalHotkeyStatusMessage = globalHotkeyManager.lastError
     }
 
     /// The legacy selection lane serializes a departure before the next selected camera can subscribe.
@@ -952,6 +1114,7 @@ public final class WatchWallAppModel {
             if !camera.enabled, slotsByCameraId[camera.id]?.isBatteryAwake == true {
                 sleepBatteryCamera(camera.id)
             }
+            reconcileCompanionCameras()
             setWallPage(wallPageIndex)
             if isAutoWallSession, mediaTask != nil {
                 syncWallSubscriptions(manager: manager)
@@ -980,7 +1143,7 @@ public final class WatchWallAppModel {
             earlyPlaybackFrames[subscription] = nil
             releaseDeferredSubscriptions(cameraId: cameraId, supersededStreamId: streamId, manager: manager)
             statusBanner = nil
-            replayEarlyFrames(subscription, controller: slot.videoController)
+            replayEarlyFrames(subscription, slot: slot)
         case let .streamUnsubscribed(cameraId, _):
             let wasIgnored = requestId.map { ignoredUnsubscribeRequestIds.remove($0) != nil } ?? false
             guard let subscription else { return }
@@ -1023,6 +1186,7 @@ public final class WatchWallAppModel {
     private func handleHello(cameras helloCameras: [CameraInfo], auth: AuthState, manager: HubConnectionManager) {
         resetLiveSession()
         cameras = helloCameras
+        reconcileCompanionCameras()
         authState = auth
         authUpdatedAtMs = Self.nowMs()
         let cameraIds = Set(cameras.map(\.id))
@@ -1074,7 +1238,7 @@ public final class WatchWallAppModel {
         slot.activeStream = active
     }
 
-    private func replayEarlyFrames(_ subscription: StreamSubscriptionInstance, controller: VideoLayerController) {
+    private func replayEarlyFrames(_ subscription: StreamSubscriptionInstance, slot: CameraStreamSlot) {
         let early = pendingFramesBySubscription.removeValue(forKey: subscription)
         discardUnclaimedFrames()
         guard let early else { return }
@@ -1092,7 +1256,7 @@ public final class WatchWallAppModel {
                 renderLiveFrame(ScopedMediaFrame(subscription: subscription, frame: paramSet))
             }
         }
-        if early.overflowed { controller.requestKeyframeRecovery() }
+        if early.overflowed { slot.requestKeyframeRecovery() }
     }
 
     private func discardUnclaimedFrames() {
@@ -1377,6 +1541,10 @@ public final class WatchWallAppModel {
         self.eventTask = nil
         liveEventRouting = nil
         resetLiveSession()
+        notificationCoordinator.resetSessionState()
+        pipCameraId = nil
+        quickPeekCameraId = nil
+        endQuickPeek()
         self.manager = nil
         restClient = nil
         slotsByCameraId.removeAll()
@@ -1510,7 +1678,7 @@ public final class WatchWallAppModel {
     }
 
     private func renderCameraFrame(_ frame: MediaFrame, on slot: CameraStreamSlot) {
-        slot.videoController.enqueue(frame: frame)
+        slot.enqueue(frame: frame)
         if slot.isBatteryAwake, slot.batterySleepDeadline == nil, slot.decoderStats.framesDecoded > 0,
            let timeout = batteryTimeouts[slot.cameraId] {
             startBatteryCountdown(for: slot, timeout: timeout)
@@ -1762,6 +1930,101 @@ public final class WatchWallAppModel {
         slot(for: cameraId).resetDigitalZoom()
     }
 
+    // MARK: Camera notifications
+
+    public func refreshNotificationAuthorizationStatus() {
+        updateNotificationAuthorization(request: false)
+    }
+
+    public func requestNotificationAuthorization() {
+        updateNotificationAuthorization(request: true)
+    }
+
+    private func updateNotificationAuthorization(request: Bool) {
+        notificationAuthorizationTask?.cancel()
+        guard notificationDeliverer.isSupportedInCurrentProcess else {
+            notificationAuthorizationStatus = .unavailableUnbundled
+            return
+        }
+        notificationAuthorizationTask = Task { [weak self, notificationDeliverer] in
+            let status = request ? await notificationDeliverer.requestAuthorization() : await notificationDeliverer.authorizationStatus()
+            guard let self, !Task.isCancelled else { return }
+            self.notificationAuthorizationStatus = status
+            self.notificationAuthorizationTask = nil
+        }
+    }
+
+    public func sendTestNotification() {
+        guard notificationDeliverer.isSupportedInCurrentProcess,
+              let camera = enabledCamera(presentationCameraId) ?? wallCameras.first else { return }
+        let preferences = preferences
+        let fetchSnapshot = notificationSnapshotFetcher(cameraId: camera.id, cameraName: camera.name, subtitle: "TEST ALERT")
+        let session = sessionGeneration
+        Task { [weak self, notificationCoordinator] in
+            let snapshot = preferences.notificationIncludeSnapshots
+                ? await notificationCoordinator.snapshotBeforeTimeout(fetchSnapshot) : nil
+            guard let self, self.isCurrentSession(session) else { return }
+            do {
+                try await notificationCoordinator.sendTestNotification(camera: camera, snapshotData: snapshot, preferences: preferences)
+            } catch {
+                self.statusBanner = "Could not deliver the test alert. Check WatchWall’s macOS notification permissions."
+            }
+        }
+    }
+
+    public func handleNotificationAction(_ payload: NotificationRoutePayload) {
+        if payload.action == .openPiP {
+            openPiP(payload.cameraId)
+            return
+        }
+        openMainWindowHandler?()
+        if payload.action == .openEvent || (payload.action == .defaultOpen && payload.recordingId?.isEmpty == false) {
+            let event = events.first { $0.id == payload.eventId } ?? EventRecord(
+                id: payload.eventId, cameraId: payload.cameraId, kind: payload.kind,
+                occurredAtMs: payload.occurredAtMs, recordingId: payload.recordingId
+            )
+            openEventInTimeline(event)
+        } else {
+            workspaceSection = .wall
+            enterSingleFocus(payload.cameraId)
+            if payload.action == .openCamera, enabledCamera(payload.cameraId)?.isBatterySolar == true,
+               slotsByCameraId[payload.cameraId]?.isBatteryAwake != true {
+                wakeBatteryCamera(payload.cameraId, reason: .manualClick)
+            }
+        }
+    }
+
+    private func notificationSnapshotFetcher(
+        cameraId: CameraId, cameraName: String, subtitle: String, thumbnailPath: String? = nil
+    ) -> @Sendable () async -> Data? {
+        if mode == .mockPreview {
+            return { MockCatalog.makeSyntheticSnapshotJPEG(cameraName: cameraName, subtitle: subtitle) }
+        }
+        let client = restClient
+        let cachedSnapshot = slotsByCameraId[cameraId]?.cachedSnapshotData
+        return {
+            if let thumbnailPath, let image = try? await client?.fetchRelativeImage(path: thumbnailPath),
+               AlertNotificationRequest.imageFileExtension(for: image) != nil { return image }
+            if let cachedSnapshot, AlertNotificationRequest.imageFileExtension(for: cachedSnapshot) != nil { return cachedSnapshot }
+            return try? await client?.fetchSnapshot(cameraId: cameraId)
+        }
+    }
+
+    private func notifyAboutNewEvent(_ event: EventRecord) {
+        guard notificationDeliverer.isSupportedInCurrentProcess else { return }
+        let cameraName = cameras.first { $0.id == event.cameraId }?.name ?? "Camera"
+        let preferences = preferences
+        let fetchSnapshot = notificationSnapshotFetcher(
+            cameraId: event.cameraId, cameraName: cameraName, subtitle: event.kind.rawValue.uppercased(),
+            thumbnailPath: event.thumbnailUrl
+        )
+        let session = sessionGeneration
+        Task { [weak self, notificationCoordinator] in
+            guard self?.isCurrentSession(session) == true else { return }
+            await notificationCoordinator.notify(event: event, cameraName: cameraName, preferences: preferences, fetchSnapshot: fetchSnapshot)
+        }
+    }
+
     // MARK: Events and recordings
 
     private static func nowMs() -> UInt64 {
@@ -1863,6 +2126,7 @@ public final class WatchWallAppModel {
         if events.count > 1, events[0].occurredAtMs < events[1].occurredAtMs {
             events.sort { $0.occurredAtMs > $1.occurredAtMs }
         }
+        notifyAboutNewEvent(event)
         guard !recentBatteryWakeEventIds.contains(event.id) else { return }
         guard preferences.autoWakeBatteryOnMotion,
               [.motion, .person, .pet, .vehicle, .ring].contains(event.kind),

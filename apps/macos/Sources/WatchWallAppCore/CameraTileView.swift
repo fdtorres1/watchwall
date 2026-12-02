@@ -403,6 +403,7 @@ struct CameraTileView: View {
             .accessibilityLabel("Refresh Snapshot")
 
             focusButton
+            pipButton
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
@@ -485,8 +486,20 @@ struct CameraTileView: View {
                     .accessibilityLabel("PTZ")
                 }
             }
+            pipButton
             eventsButton
         }
+    }
+
+    private var pipButton: some View {
+        Button {
+            model.openPiP(camera.id)
+        } label: {
+            WallLabel(title: "PiP", symbol: "pip.enter", iconOnly: compact)
+        }
+        .buttonStyle(WallControlButtonStyle())
+        .help("Pop out this camera in a floating Picture in Picture window")
+        .accessibilityLabel("Picture in Picture")
     }
 
     private var focusButton: some View {

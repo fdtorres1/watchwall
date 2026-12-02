@@ -9,13 +9,13 @@
 - **Issue #2** — Build `watchwall-hub` core: Axum HTTP/WS server, bearer-token auth, keyframe GOP cache, multi-client binary WS fan-out, and SQLite event/snapshot store. *(Done — PR `#10`)*
 - **Issue #3** — Add pure-Rust RTSP ingest (`retina`) for wired cameras with automatic reconnect, keyframe extraction, and stream health telemetry. *(Done — PR `#12`)*
 
-## M2: Isolated Eufy P2P Sidecar & Hub Integration
+## M2: Isolated Eufy P2P Sidecar & Hub Integration — **Done**
 - **Issue #4** — Build `bridge/` Node/TS sidecar around `bropat/eufy-security-client` (auth/CAPTCHA/2FA challenge flow, real-time push events, battery/solar wake-on-demand P2P streaming, PTZ control, SD-card recording list/playback). *(Done — PR `#11`)*
-- **Issue #5** — Supervise `bridge/` from `watchwall-hub` and wire P2P streams, PTZ commands, events, snapshots, and SD playback endpoints end-to-end. *(Ready — unblocked by #2 and #4)*
+- **Issue #5** — Supervise `bridge/` from `watchwall-hub` and wire P2P streams, PTZ commands, events, snapshots, and SD playback endpoints end-to-end. *(Done — PR `#14`)*
 
-## M3: Native Universal SwiftUI Viewer (`arm64` + `x86_64`, macOS 15+)
+## M3: Native Universal SwiftUI Viewer (`arm64` + `x86_64`, macOS 15+) — **Done**
 - **Issue #6** — Scaffold SwiftUI app (`apps/macos/`) with `VideoToolbox` H.264/H.265 hardware decoder, hub WebSocket client, Keychain token storage, and mock-stream harness. *(Done — PR `#13`)*
-- **Issue #7** — Build the 2×2 multi-camera monitor wall, smart solar/battery wake-on-motion/click tile with auto-sleep timer, PTZ controls (pad + keyboard arrows + presets), and event timeline with SD playback. *(Ready — unblocked by #6)*
+- **Issue #7** — Build the 2×2 multi-camera monitor wall, smart solar/battery wake-on-motion/click tile with auto-sleep timer, PTZ controls (pad + keyboard arrows + presets), and event timeline with SD playback. *(Done — PR `#15`)*
 
-## M4: Intel Mac mini `launchd` Packaging & Companion Polish
-- **Issue #8** — Add menu-bar quick-peek popover, global toggle shortcut, always-on-top floating PiP window, native macOS alert notifications, and `deploy/launchd/` installer + cross-compiled release build scripts for Intel Mac mini (`macOS 15.8.3`). *(Blocked on #5, #7)*
+## M4: Intel Mac mini `launchd` Packaging & Companion Polish — **Implementation complete**
+- **Issue #8** — Add menu-bar quick-peek, a global toggle shortcut, floating PiP, and native alert notifications. Package the Universal macOS 15+ app and the Intel hub with a `launchd` installer. *(Implemented in the Issue #8 worktree. Live hardware validation and release tagging are pending.)*

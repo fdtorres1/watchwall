@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import WatchWallProtocol
 
 public struct SettingsView: View {
     @Bindable var model: WatchWallAppModel
@@ -20,10 +22,19 @@ public struct SettingsView: View {
             wallSettings
                 .tabItem { Label("Wall & Battery", systemImage: "square.grid.2x2") }
                 .tag(WatchWallAppModel.SettingsTab.preferences)
+            companionSettings
+                .tabItem { Label("Companion & Alerts", systemImage: "bell.badge") }
+                .tag(WatchWallAppModel.SettingsTab.companion)
         }
         .padding(12)
         .onChange(of: model.hubURLInput) { model.refreshStoredTokenState() }
-        .onAppear { model.refreshStoredTokenState() }
+        .onAppear {
+            model.refreshStoredTokenState()
+            model.refreshNotificationAuthorizationStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshNotificationAuthorizationStatus()
+        }
         .onDisappear { model.clearSensitiveDrafts() }
     }
 
@@ -183,6 +194,129 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private static let notifiableKinds: [(kind: EventKind, title: String)] = [
+        (.person, "Person"), (.ring, "Doorbell Ring"), (.motion, "Motion"), (.pet, "Pet"),
+        (.vehicle, "Vehicle"), (.crying, "Crying"), (.batteryLow, "Battery Low"), (.cameraOffline, "Camera Offline"),
+    ]
+
+    private var companionSettings: some View {
+        let cooldown = preference(\.notificationCooldownSecs)
+        let hotkey = preference(\.globalHotkey)
+        return Form {
+            Section {
+                Toggle("Enable macOS push notifications", isOn: preference(\.notificationsEnabled))
+                Toggle("Play alert sound", isOn: preference(\.notificationSoundEnabled))
+                Toggle("Attach camera snapshot", isOn: preference(\.notificationIncludeSnapshots))
+                Stepper(
+                    "Alert cooldown per camera and event type: \(cooldown.wrappedValue)s",
+                    value: cooldown, in: 0 ... 300, step: 5
+                )
+                DisclosureGroup("Alert on these events") {
+                    ForEach(Self.notifiableKinds, id: \.kind) { entry in
+                        Toggle(entry.title, isOn: notifiedKindBinding(entry.kind))
+                    }
+                }
+                HStack {
+                    Label(notificationStatusText, systemImage: notificationStatusSymbol)
+                        .foregroundStyle(notificationStatusColor)
+                    Spacer()
+                    Button("Request Permission") { model.requestNotificationAuthorization() }
+                        .disabled(model.notificationAuthorizationStatus == .unavailableUnbundled)
+                    Button("Send Test Alert") { model.sendTestNotification() }
+                        .disabled(model.notificationAuthorizationStatus == .unavailableUnbundled)
+                }
+                if model.notificationAuthorizationStatus == .unavailableUnbundled {
+                    Text("Native macOS banners need the bundled app. Package and launch it with ./scripts/package-macos-app.sh; `swift run` builds cannot post notifications.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if model.notificationAuthorizationStatus == .denied {
+                    Text("Notifications are turned off for WatchWall. Enable them in System Settings › Notifications.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Notifications")
+            }
+
+            Section {
+                Toggle("Enable global quick-peek shortcut", isOn: preference(\.globalHotkeyEnabled))
+                Picker("Global shortcut", selection: hotkey) {
+                    ForEach(GlobalHotkeyShortcut.presets) { preset in
+                        Text(preset.displayString).tag(preset)
+                    }
+                    if !GlobalHotkeyShortcut.presets.contains(hotkey.wrappedValue) {
+                        Text(hotkey.wrappedValue.displayString).tag(hotkey.wrappedValue)
+                    }
+                }
+                .disabled(!model.preferences.globalHotkeyEnabled)
+                if let message = model.globalHotkeyStatusMessage {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Label(hotkeyStatusText, systemImage: model.isGlobalHotkeyRegistered ? "checkmark.circle.fill" : "circle.dashed")
+                        .font(.caption)
+                        .foregroundStyle(model.isGlobalHotkeyRegistered ? Color.green : Color.secondary)
+                }
+                Toggle("Keep Floating PiP always on top", isOn: preference(\.pipAlwaysOnTop))
+            } header: {
+                Text("Menu-Bar Quick-Peek & Floating PiP")
+            } footer: {
+                Text("The shortcut toggles the menu-bar quick-peek from any app. Pop a camera into Picture in Picture from the wall, the quick-peek, or ⇧⌘P.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var notificationStatusText: String {
+        switch model.notificationAuthorizationStatus {
+        case .notDetermined: "Permission not requested"
+        case .authorized: "Notifications allowed"
+        case .provisional: "Delivered quietly (provisional)"
+        case .denied: "Notifications denied"
+        case .unavailableUnbundled: "Unavailable (unbundled build)"
+        }
+    }
+
+    private var notificationStatusSymbol: String {
+        switch model.notificationAuthorizationStatus {
+        case .authorized, .provisional: "checkmark.circle.fill"
+        case .notDetermined: "questionmark.circle"
+        case .denied: "xmark.octagon.fill"
+        case .unavailableUnbundled: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var notificationStatusColor: Color {
+        switch model.notificationAuthorizationStatus {
+        case .authorized, .provisional: .green
+        case .notDetermined: .secondary
+        case .denied: .red
+        case .unavailableUnbundled: .orange
+        }
+    }
+
+    private var hotkeyStatusText: String {
+        if model.isGlobalHotkeyRegistered { return "Registered" }
+        return model.preferences.globalHotkeyEnabled ? "Not registered" : "Disabled"
+    }
+
+    private func notifiedKindBinding(_ kind: EventKind) -> Binding<Bool> {
+        Binding {
+            model.preferences.notifiedEventKinds.contains(kind)
+        } set: { enabled in
+            var preferences = model.preferences
+            var kinds = preferences.notifiedEventKinds
+            if enabled {
+                if !kinds.contains(kind) { kinds.append(kind) }
+            } else {
+                kinds.removeAll { $0 == kind }
+            }
+            preferences.notifiedEventKinds = kinds
+            model.updatePreferences(preferences)
+        }
     }
 
     private func preference<Value>(_ keyPath: WritableKeyPath<WallPreferences, Value>) -> Binding<Value> {

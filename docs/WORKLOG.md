@@ -27,3 +27,16 @@
 - Scaffolded Universal (`arm64` + `x86_64`) Swift 6.0 / macOS 15.0+ SwiftPM package under `apps/macos/` (`WatchWallProtocol`, `WatchWallClient`, `WatchWallVideo`, `WatchWallAppCore`, `WatchWallApp`).
 - Implemented exact 24-byte big-endian `MediaFrame` binary codec, `Codable` REST/WebSocket models & envelopes, per-kind `AnnexBParameterSetCache`, per-hub macOS Keychain bearer-token storage, TLS-default/remote-plaintext opt-in policy, and multiplexed `/ws` `HubConnectionManager` with bounded purgeable queues and `StreamSubscriptionInstance` + `cameraId` ownership scoping.
 - Built `VideoToolbox` / `AVSampleBufferDisplayLayer` H.264 & H.265 decoder pipeline with synthetic mock preview, single-window SwiftUI viewer with live telemetry state refresh and deferred stale cleanup, comprehensive XCTest suites (`WatchWallProtocolTests`, `WatchWallClientTests`, `WatchWallVideoTests`, `WatchWallAppTests`), and enabled the `macos-15` Universal CI job in `.github/workflows/ci.yml`.
+
+## 2026-12-01 — Issue #5: Bridge Supervision & Hub Wiring (PR #14)
+- Added the process supervisor and loopback IPC client under `crates/hub/src/bridge/` to start and monitor the Node sidecar and reconnect when IPC drops. Wired P2P stream fan-out and idle stop, PTZ, Eufy auth challenges, persistent events and snapshots, and SD recording discovery and playback into the hub.
+- Added synthetic IPC coverage in `crates/hub/tests/bridge_integration.rs` for camera discovery, P2P subscriptions, PTZ and authentication, event and snapshot persistence, playback cleanup, and sidecar restart.
+
+## 2026-12-01 — Issue #7: 2×2 Monitor Wall, Smart Battery Tile, PTZ, Timeline & Auth UI (PR #15)
+- Added the 2×2 camera wall and Single Focus to `apps/macos/`, with battery snapshots, motion and manual wake, and an idle sleep countdown.
+- Added the PTZ HUD and keyboard controls, 2K P2P switching, digital zoom, an event timeline with timed SD playback, and Eufy CAPTCHA and two-factor challenge UI.
+
+## 2026-12-01 — Issue #8: Companion Quick-Peek, Floating PiP, Native Notifications & `launchd` Installer
+- Added the menu-bar Quick-Peek and configurable global shortcut, floating PiP with a camera picker and pinning, and **Companion & Alerts** settings in `apps/macos/`. Added native notifications with snapshot attachments, event filtering, per-camera cooldown, and actions that open the timeline, camera, or PiP.
+- Added `deploy/launchd/` install and uninstall scripts for LaunchAgent and LaunchDaemon modes, with a launcher that checks private `hub.env` permissions. Added `scripts/package-hub-release.sh` for the hub and production bridge bundle and `scripts/package-macos-app.sh` for the signed Universal app.
+- Added `scripts/verify-deploy-packaging.sh` to exercise installs, upgrades, permission checks, and removal in an offline sandbox. Documented packaging, service setup, and local and remote client pairing in the two READMEs. Intel Mac mini deployment and live camera verification are pending.

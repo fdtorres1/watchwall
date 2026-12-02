@@ -8,12 +8,13 @@ It is one SwiftPM package with four public products and an internal app library:
 | `WatchWallProtocol` | library | Wire contracts shared with the hub: JSON models/envelopes and the 24-byte binary media frame codec (`MediaFrame`). |
 | `WatchWallClient` | library | Hub address parsing (`HubEndpoint`), typed REST client, the multiplexed `/ws` connection manager (`HubConnectionManager`), and Keychain bearer-token storage. |
 | `WatchWallVideo` | library | Annex B parsing, VideoToolbox-ready sample buffers, `AVSampleBufferDisplayLayer` rendering (`VideoDisplayLayerView`), and the synthetic mock stream used for previews and tests. |
-| `WatchWallAppCore` | internal library | App model and SwiftUI views for the camera wall, battery wake and sleep, PTZ and zoom, the event timeline, SD playback, and settings. |
-| `WatchWallApp` | executable | SwiftUI entry point and window scene. |
+| `WatchWallAppCore` | internal library | App model, camera wall, PTZ and zoom, event timeline and SD playback, companion controls, global shortcut handling, alert coordination, and settings. |
+| `WatchWallApp` | executable | SwiftUI entry point for the main window, menu-bar extra, and app commands. |
 
 The package includes `WatchWallProtocolTests`, `WatchWallClientTests`, `WatchWallVideoTests`, and
 `WatchWallAppTests`. The app tests cover the camera wall and camera switching, battery wake and
-auto-sleep, PTZ and zoom, event timeline and SD playback, and Eufy authentication flows.
+auto-sleep, PTZ and zoom, event timeline and SD playback, Eufy authentication flows, and companion
+preferences, subscriptions, and alert routing.
 
 ## Features
 
@@ -35,10 +36,23 @@ auto-sleep, PTZ and zoom, event timeline and SD playback, and Eufy authenticatio
   **Search events…**, or enable **Has SD Clip**. The timeline caches thumbnails and uses cursor
   pagination for **Load More**. Choose **Play Clip** on an event with a recording, or browse
   **SD Recordings** for the selected camera to play a timed clip from its SD card.
+- **Menu-bar Quick-Peek.** Click the WatchWall menu-bar item or press the global shortcut while
+  WatchWall is running. The default is `⌃⌥W`. **Companion & Alerts** also offers `⌃⌥P`, `⌃⌥K`,
+  `⌃⇧W`, and `⌥⇧W`, and lets you disable the global shortcut.
+- **Floating PiP.** Use **Toggle Floating PiP** (`⇧⌘P`) to open or close the window. Pin it above
+  other windows, choose **S**, **M**, or **L** sizing, or switch the live camera. The window offers
+  wake and sleep controls for battery cameras, 2K P2P for supported cameras, and **Open in Wall**
+  to focus the camera in the main window.
+- **Native alerts.** With macOS notification permission, `UNUserNotificationCenter` shows alerts
+  with optional JPEG snapshot attachments when a snapshot is available. Choose which event kinds
+  trigger alerts and set a per-camera cooldown. Clicking an alert opens the event in the timeline
+  when it references an SD recording and focuses the camera otherwise. The **View Event**,
+  **Open Camera**, and **Open in PiP** actions let you choose the destination directly.
 - **Tabbed settings.** **Hub Connection** stores bearer tokens in macOS Keychain and warns before
   allowing remote plaintext HTTP. **Eufy Account** shows bridge and sign-in status and submits
   CAPTCHA or two-factor challenges. **Wall & Battery** saves telemetry visibility, battery wake
-  and sleep preferences, PTZ speed, and PTZ step duration.
+  and sleep preferences, PTZ speed, and PTZ step duration. **Companion & Alerts** holds shortcut,
+  PiP pinning, and notification preferences.
 
 ## Build and test
 
@@ -50,11 +64,23 @@ external SSD:
 ./scripts/ssd-run bash -lc 'swift test --package-path apps/macos --scratch-path "$SWIFTPM_SCRATCH_PATH" --cache-path "$SWIFTPM_CACHE_PATH"'
 ```
 
-Universal (`arm64` + `x86_64`) release build:
+## Package WatchWall.app
+
+From the repository root, build and open the signed Universal app for macOS 15.0 or newer:
 
 ```bash
-./scripts/ssd-run bash -lc 'swift build --package-path apps/macos -c release --arch arm64 --arch x86_64 --scratch-path "$SWIFTPM_SCRATCH_PATH" --cache-path "$SWIFTPM_CACHE_PATH"'
+./scripts/package-macos-app.sh
+open local/dist/WatchWall.app
 ```
+
+The script uses `./scripts/ssd-run` with `MACOSX_DEPLOYMENT_TARGET=15.0`, signs the app ad hoc
+by default, and writes the app bundle, versioned ZIP, and SHA-256 checksum to `local/dist/`.
+Pass `--sign` with a signing identity to use that identity.
+
+Launch the packaged `WatchWall.app` to request and use Notification Center permissions under
+bundle identifier `com.watchwall.macos`. WatchWall only enables `UNUserNotificationCenter` from
+within an identified app bundle. The signed app also gives you a consistent identity for normal
+Keychain use. The bare SwiftPM executable uses the login Keychain for development.
 
 ## Run the mock preview
 
@@ -78,7 +104,8 @@ Then, in the window:
 
 ## Connect to a live hub
 
-1. Start `watchwall-hub` (it binds to `127.0.0.1:8791` by default).
+1. Start `watchwall-hub` (it binds to `127.0.0.1:8791` by default). See the
+   [hub deployment guide](../../README.md#deploy-the-hub-on-an-always-on-intel-mac-mini) for service setup.
 2. Open **Settings…** and select **Hub Connection**. Enter the **Hub URL**, for example
    `http://127.0.0.1:8791`. For a remote hub, enter its bearer token in **Bearer Token** and
    choose **Save Token**.
@@ -92,7 +119,7 @@ macOS Keychain. The connection settings store keeps the last-used hub URL in `Us
 The typed token, health result, and plaintext opt-in clear when the hub address changes or settings close.
 
 **Transport security.** A hub address without a scheme defaults to HTTPS for every remote host
-(`hub.watchwall.example` becomes `https://hub.watchwall.example`) and to HTTP only for loopback
+(`hub.example.invalid` becomes `https://hub.example.invalid`) and to HTTP only for loopback
 (`localhost`, `127.0.0.1`, `::1`). A remote hub that is only reachable over plaintext must be entered as
 `http://...`; the app then shows a warning and keeps **Test Health** and **Connect** disabled until you enable
 **Allow plaintext HTTP (private VPN / Tailscale only)**. The opt-in resets whenever the hub address changes.
